@@ -1,0 +1,58 @@
+# AeroEdge Master Configuration
+# Phase 1 fields are consumed directly by src/preprocess.py.
+# Downstream fields (inference, analytics, app) are reserved for Phases 2-4.
+
+preprocess:
+  # Model input size as [height, width]
+  input_size: [640, 640]
+  # YOLO standard neutral gray border padding in BGR
+  pad_value: [114, 114, 114]
+  # Allow upscaling frames smaller than input_size
+  allow_upscale: true
+  # Normalize output NCHW float32 tensor from [0, 255] to [0.0, 1.0]
+  normalize: true
+
+  clahe:
+    enabled: true
+    clip_limit: 2.5
+    tile_grid_size: [8, 8]
+    # When true, computes a lightweight haze/contrast score and blends proportionally
+    adaptive: true
+    # Supported: "dark_channel_contrast", "dark_channel", "luminance_std"
+    score_method: "dark_channel_contrast"
+    # Thumbnail max dimension used to compute the score with minimal CPU overhead
+    downsample_max_dim: 160
+    # Score <= low_threshold -> alpha = 0.0 (fast path: skips CLAHE)
+    low_threshold: 0.25
+    # Score >= high_threshold -> alpha = max_strength
+    high_threshold: 0.65
+    max_strength: 1.0
+
+# Synthetic degradation presets for robustness benchmarking (Phase 3)
+degradation:
+  haze:
+    severity: 0.5
+    atmospheric_light: [235, 235, 235]
+    depth_gradient: false
+  motion_blur:
+    kernel_size: 15
+    angle_deg: 0.0
+  gaussian_noise:
+    sigma: 15.0
+
+# --- Reserved for Phases 2-4 ---
+inference:
+  model_path: "models/yolo26n_visdrone_int8.onnx"
+  baseline_model_path: "models/yolo26n_visdrone_fp32.onnx"
+  obb_model_path: "models/yolo26n_obb_dota_fp32.onnx"
+  conf_threshold: 0.25
+  iou_threshold: 0.45
+
+sahi:
+  tile_size: [640, 640]
+  overlap_ratio: 0.20
+
+analytics:
+  heatmap_decay: 0.96
+  heatmap_sigma: 15.0
+  roi_polygons: []

@@ -1,0 +1,9 @@
+# AeroEdge minimal edge runtime dependencies
+# STRICT RULE: No torch, torchvision, ultralytics, jupyter, or matplotlib here.
+numpy>=1.26,<3.0
+opencv-python>=4.9,<5.0
+onnxruntime>=1.19,<2.0
+PyYAML>=6.0,<7.0
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.30,<1.0
+websockets>=12.0,<16.0

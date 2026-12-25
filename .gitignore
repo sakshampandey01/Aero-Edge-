@@ -1,0 +1,62 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+env/
+
+# Testing & linting
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# IDEs & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Models & weights (large binary artifacts)
+models/*.pt
+models/*.pth
+models/*.onnx
+models/*.onnx.data
+models/*.engine
+!models/.gitkeep
+
+# Datasets & media
+data/calibration/*
+!data/calibration/.gitkeep
+data/samples/*
+!data/samples/.gitkeep
+data/visdrone/
+data/VisDrone*/
+data/dota/
+data/raw/
+data/downloads/
+*.zip
+*.tar
+*.tar.gz
+*.mp4
+*.avi
+*.mov
+*.mkv
+
+# Runs & temp outputs
+runs/
+wandb/
+mlruns/
+*.log
+tmp/
+scratch/

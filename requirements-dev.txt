@@ -1,0 +1,7 @@
+# Development, testing, and EDA dependencies (NOT required for edge runtime)
+-r requirements-edge.txt
+pytest>=8.0,<10.0
+matplotlib>=3.8,<4.0
+pandas>=2.1,<3.0
+jupyter>=1.0,<2.0
+ipykernel>=6.29,<7.0
