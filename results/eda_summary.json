@@ -1,0 +1,27 @@
+{
+  "dataset": "VisDrone2019-DET (train + val only; test-dev excluded)",
+  "num_images_train": 6471,
+  "num_images_val": 548,
+  "num_annotations_total": 381963,
+  "boxes_per_image_mean": 54.42,
+  "boxes_per_image_median": 43.0,
+  "boxes_per_image_p95": 135.0,
+  "boxes_per_image_max": 902,
+  "pct_small_lt_32x32_native": 61.29,
+  "pct_small_lt_16x16_native": 26.48,
+  "pct_small_lt_32x32_at_640": 90.74,
+  "pct_small_lt_16x16_at_640": 68.43,
+  "pct_small_lt_8x8_at_640": 33.0,
+  "class_counts": {
+    "pedestrian": 88181,
+    "people": 32184,
+    "bicycle": 11767,
+    "car": 158930,
+    "van": 26931,
+    "truck": 13625,
+    "tricycle": 5857,
+    "awning-tricycle": 3778,
+    "bus": 6177,
+    "motor": 34533
+  }
+}
