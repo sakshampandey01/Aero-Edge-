@@ -1,0 +1,106 @@
+{
+  "pytorch_val_metrics": {
+    "baseline_640": {
+      "imgsz": 640,
+      "weights_pt": "/content/aeroedge/runs/visdrone/yolo26n_visdrone_640/weights/best.pt",
+      "map50": 0.2128,
+      "map50_95": 0.1162,
+      "precision": 0.3121,
+      "recall": 0.2583
+    },
+    "highres": {
+      "imgsz": 960,
+      "weights_pt": "/content/aeroedge/runs/visdrone/yolo26n_visdrone_960/weights/best.pt",
+      "map50": 0.3765,
+      "map50_95": 0.2183,
+      "precision": 0.4875,
+      "recall": 0.3788
+    }
+  },
+  "models": {
+    "visdrone_640_fp32": {
+      "path": "yolo26n_visdrone_fp32.onnx",
+      "size_mb": 9.404,
+      "opset": 17,
+      "inputs": [
+        {
+          "name": "images",
+          "shape": [
+            1,
+            3,
+            640,
+            640
+          ],
+          "type": "tensor(float)"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output0",
+          "shape": [
+            1,
+            14,
+            8400
+          ],
+          "type": "tensor(float)"
+        }
+      ]
+    },
+    "visdrone_960_fp32": {
+      "path": "yolo26n_visdrone_960_fp32.onnx",
+      "size_mb": 9.605,
+      "opset": 17,
+      "inputs": [
+        {
+          "name": "images",
+          "shape": [
+            1,
+            3,
+            960,
+            960
+          ],
+          "type": "tensor(float)"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output0",
+          "shape": [
+            1,
+            14,
+            18900
+          ],
+          "type": "tensor(float)"
+        }
+      ]
+    },
+    "obb_dota_fp32": {
+      "path": "yolo26n_obb_dota_fp32.onnx",
+      "size_mb": 9.569,
+      "opset": 17,
+      "inputs": [
+        {
+          "name": "images",
+          "shape": [
+            1,
+            3,
+            640,
+            640
+          ],
+          "type": "tensor(float)"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output0",
+          "shape": [
+            1,
+            20,
+            8400
+          ],
+          "type": "tensor(float)"
+        }
+      ]
+    }
+  }
+}
