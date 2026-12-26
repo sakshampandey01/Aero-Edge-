@@ -14,11 +14,11 @@ baseline_640:
   name: "yolo26n_visdrone_640"
   imgsz: 640
   epochs: 30          # Pareto sweet spot (~90-95% of 60-epoch mAP in half the time)
-  batch: 32           # Good T4 utilization for yolo26n (~5.3 MB)
+  batch: 64           # Halves step overhead; ~11 GB / 15 GB T4 VRAM (safe w/ amp=true)
   patience: 12
   max_det: 600        # Covers VisDrone dense frames well beyond default 300 (P95=135)
   cache: "ram"        # Fits in Colab 12.7 GB RAM; eliminates per-epoch JPEG disk I/O
-  close_mosaic: 5     # Sharpen tight box regression on final 5 epochs
+  close_mosaic: 10    # Less CPU stitching in final third + sharper box regression
 
 highres_sweep:
   name: "yolo26n_visdrone_960"
@@ -41,9 +41,11 @@ common:
   lrf: 0.01
   weight_decay: 0.0005
   seed: 42
-  deterministic: true
+  deterministic: false # Enables cudnn.benchmark & faster non-deterministic CUDA kernels
   amp: true
-  workers: 2          # Matches free Colab's 2 vCPUs (avoids thread thrashing)
+  plots: false         # Skip intermediate matplotlib disk writes (metrics still logged)
+  val: true            # Keep enabled so best.pt saves the true highest-mAP epoch
+  workers: 2           # Matches free Colab's 2 vCPUs (avoids thread thrashing)
 
   # Augmentations tuned for aerial / UAV views & fast CPU throughput
   hsv_h: 0.015
