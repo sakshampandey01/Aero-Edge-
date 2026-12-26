@@ -13,30 +13,30 @@ obb_model_arch: "yolo26n-obb.pt"
 baseline_640:
   name: "yolo26n_visdrone_640"
   imgsz: 640
-  epochs: 25
+  epochs: 60          # Full Master Spec baseline schedule (50-100 epochs)
   batch: 32           # Split across 2x T4 GPUs when DDP is active (16/GPU)
-  patience: 10
-  max_det: 500
-  cache: "ram"        # Fits comfortably in Kaggle 30 GB RAM; eliminates JPEG disk I/O
-  close_mosaic: 5
+  patience: 20
+  max_det: 600        # Covers VisDrone dense frames well beyond default 300 (P95=135)
+  cache: "ram"        # ~8 GB total across 2 DDP ranks; fits comfortably in 30 GB RAM
+  close_mosaic: 10    # Sharpen tight box regression on final 10 epochs
 
 highres_sweep:
-  name: "yolo26n_visdrone_960"
-  # Fine-tunes from baseline_640/weights/best.pt (2-3x faster than from scratch).
-  # Switch to 1280 if running on P100/L4/A100-class VRAM (24GB+).
-  imgsz: 960
-  epochs: 20
-  batch: 16           # Split across 2x T4 GPUs when DDP is active (8/GPU)
-  patience: 10
-  max_det: 500
-  cache: "disk"       # DDP-safe for 2x worker RAM replication at 960px
-  close_mosaic: 5
+  name: "yolo26n_visdrone_1280"
+  # 4x pixel area vs 640 -> directly rescues VisDrone targets that shrink below 8x8 px.
+  # Warm-starts from baseline_640/weights/best.pt (faster convergence + higher AR_small).
+  imgsz: 1280
+  epochs: 40
+  batch: 8            # Split across 2x T4 GPUs when DDP is active (4/GPU, VRAM-safe)
+  patience: 15
+  max_det: 600
+  cache: "disk"       # DDP-safe for 2x worker RAM replication at 1280px
+  close_mosaic: 10
 
 # Shared optimization & small-target-friendly augmentation settings
 common:
   optimizer: "auto"
   cos_lr: true
-  warmup_epochs: 2.0
+  warmup_epochs: 3.0
   lr0: 0.01
   lrf: 0.01
   weight_decay: 0.0005
@@ -57,7 +57,7 @@ common:
   fliplr: 0.5
   flipud: 0.0         # Avoid upside-down oblique vehicles/pedestrians
   mosaic: 1.0
-  mixup: 0.05
+  mixup: 0.1
   copy_paste: 0.1     # Helps rare small classes (awning-tricycle, tricycle, bus)
 
 export:
