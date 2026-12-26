@@ -13,32 +13,37 @@ obb_model_arch: "yolo26n-obb.pt"
 baseline_640:
   name: "yolo26n_visdrone_640"
   imgsz: 640
-  epochs: 60
-  batch: 16
-  patience: 20
+  epochs: 25
+  batch: 32
+  patience: 10
   max_det: 500
+  cache: "ram"        # Fits in free Colab RAM; eliminates per-epoch JPEG disk I/O
+  close_mosaic: 5
 
 highres_sweep:
   name: "yolo26n_visdrone_960"
-  # Switch to 1280 if running on L4 / A100 (24GB+ VRAM)
+  # Fine-tunes from baseline_640/weights/best.pt (2-3x faster than from scratch).
+  # Switch to 1280 if running on L4 / A100 (24GB+ VRAM).
   imgsz: 960
-  epochs: 60
-  batch: 8
-  patience: 20
+  epochs: 20
+  batch: 16
+  patience: 10
   max_det: 500
+  cache: "disk"       # Safer for free Colab 12.7 GB system RAM at 960px
+  close_mosaic: 5
 
 # Shared optimization & small-target-friendly augmentation settings
 common:
   optimizer: "auto"
   cos_lr: true
-  warmup_epochs: 3.0
+  warmup_epochs: 2.0
   lr0: 0.01
   lrf: 0.01
   weight_decay: 0.0005
   seed: 42
   deterministic: true
   amp: true
-  workers: 4
+  workers: 2          # Free Colab has 2 vCPUs; >2 causes thread thrashing
 
   # Augmentations tuned for aerial / UAV views
   hsv_h: 0.015
@@ -52,9 +57,8 @@ common:
   fliplr: 0.5
   flipud: 0.0         # Avoid upside-down oblique vehicles/pedestrians
   mosaic: 1.0
-  mixup: 0.1
+  mixup: 0.05
   copy_paste: 0.1     # Helps rare small classes (awning-tricycle, tricycle, bus)
-  close_mosaic: 15    # Disable mosaic for final epochs to sharpen tight box regression
 
 export:
   # Export simplified FP32 ONNX; Static INT8 QDQ happens in Phase 3 (src/quantize.py)
