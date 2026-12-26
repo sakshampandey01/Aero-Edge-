@@ -1,0 +1,13 @@
+# AeroEdge Colab / GPU Training Dependencies
+# NEVER install these into the production edge runtime (requirements-edge.txt).
+ultralytics>=8.4.0
+torch>=2.3.0
+torchvision>=0.18.0
+albumentations>=1.4.0
+onnx>=1.16.0
+onnxslim>=0.1.34
+onnxruntime>=1.19.0
+tensorboard>=2.16.0
+PyYAML>=6.0,<7.0
+# Optional experiment tracking (enable inside 02_colab_train_yolo26.ipynb)
+# wandb>=0.17.0

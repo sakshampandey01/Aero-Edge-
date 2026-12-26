@@ -1,0 +1,69 @@
+# AeroEdge VisDrone2019-DET Training Hyperparameters (YOLO26)
+# Consumed by notebooks/02_colab_train_yolo26.ipynb on Google Colab (T4 / L4 GPU).
+#
+# Motivation from Phase 1 EDA (results/eda_summary.json):
+#   - 61.3% of native boxes < 32x32 px; 90.7% < 32x32 px at 640x640 (33.0% < 8x8 px)
+#   - Mean 54.4 boxes/image, P95=135, max=902 -> raise max_det above default 300
+#   - ~42x imbalance (car=158,930 vs awning-tricycle=3,778) -> mosaic + copy_paste + longer warmup
+
+dataset: "VisDrone.yaml"
+model_arch: "yolo26n.pt"
+obb_model_arch: "yolo26n-obb.pt"
+
+baseline_640:
+  name: "yolo26n_visdrone_640"
+  imgsz: 640
+  epochs: 60
+  batch: 16
+  patience: 20
+  max_det: 500
+
+highres_sweep:
+  name: "yolo26n_visdrone_960"
+  # Switch to 1280 if running on L4 / A100 (24GB+ VRAM)
+  imgsz: 960
+  epochs: 60
+  batch: 8
+  patience: 20
+  max_det: 500
+
+# Shared optimization & small-target-friendly augmentation settings
+common:
+  optimizer: "auto"
+  cos_lr: true
+  warmup_epochs: 3.0
+  lr0: 0.01
+  lrf: 0.01
+  weight_decay: 0.0005
+  seed: 42
+  deterministic: true
+  amp: true
+  workers: 4
+
+  # Augmentations tuned for aerial / UAV views
+  hsv_h: 0.015
+  hsv_s: 0.6
+  hsv_v: 0.4
+  degrees: 0.0        # Keep 0 for oblique drone feeds; increase only for strict nadir
+  translate: 0.1
+  scale: 0.5
+  shear: 0.0
+  perspective: 0.0
+  fliplr: 0.5
+  flipud: 0.0         # Avoid upside-down oblique vehicles/pedestrians
+  mosaic: 1.0
+  mixup: 0.1
+  copy_paste: 0.1     # Helps rare small classes (awning-tricycle, tricycle, bus)
+  close_mosaic: 15    # Disable mosaic for final epochs to sharpen tight box regression
+
+export:
+  # Export simplified FP32 ONNX; Static INT8 QDQ happens in Phase 3 (src/quantize.py)
+  format: "onnx"
+  opset: 17
+  simplify: true
+  dynamic: false
+  half: false
+  # Keep raw/native model export clean for ONNX Runtime Static INT8 QDQ compatibility
+  visdrone_filename: "yolo26n_visdrone_fp32.onnx"
+  obb_filename: "yolo26n_obb_dota_fp32.onnx"
+  obb_imgsz: 640
