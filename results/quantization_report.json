@@ -36,6 +36,8 @@
       "size_mb": 3.008,
       "compression_ratio": 3.13,
       "calibration_samples": 250,
+      "exclusion_method": "last-12-node heuristic",
+      "qdq_debug_used_for_exclusion": false,
       "nodes_excluded": 12,
       "excluded_node_names": [
         "/model.23/Sub",

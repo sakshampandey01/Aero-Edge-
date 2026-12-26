@@ -7,8 +7,9 @@ DEV-TIME TOOL (zero PyTorch required; requires ``onnx`` + ``onnxruntime``):
 2. Runs ``quant_pre_process`` shape inference before quantization.
 3. Sweeps ``MinMax``, ``Entropy``, and ``Percentile`` (99.99%) calibration
    methods producing ``S8S8`` QDQ static INT8 ONNX models.
-4. Supports ``qdq_loss_debug`` node-sensitivity analysis to exclude the worst
-   degraded detection-head nodes (mixed-precision INT8/FP32 fallback).
+4. Logs ``qdq_loss_debug`` tensor SQNR diagnostics (for inspection only) and
+   separately builds a **last-12-node heuristic** mixed-precision INT8/FP32
+   variant keeping the final 12 eligible detection-head ops in FP32.
 
 Usage:
     python -m src.quantize \\
@@ -381,10 +382,12 @@ def run_quantization_sweep(
                 worst_nodes = [{"tensor": f"debug_unavailable: {exc}", "qdq_err": 0.0}]
 
             report["qdq_loss_debug_worst_tensors"] = worst_nodes
+            # NOTE: Exclusion below is the fixed last-12-node heuristic, NOT
+            # driven by qdq_loss_debug_worst_tensors above.
             exclude_nodes = infer_tail_exclude_nodes(prep_path, last_n_convs=12)
             mixed_path = model_path.parent / f"{stem}_int8_mixed.onnx"
             print(
-                f"[quantize] Building mixed-precision INT8/FP32 "
+                f"[quantize] Building mixed-precision INT8/FP32 via last-12-node heuristic "
                 f"(excluding {len(exclude_nodes)} tail nodes) -> {mixed_path.name} ..."
             )
             quantize_model_static_s8s8(
@@ -400,6 +403,8 @@ def run_quantization_sweep(
                 "size_mb": round(m_mb, 3),
                 "compression_ratio": round(fp32_mb / max(m_mb, 1e-6), 2),
                 "calibration_samples": len(reader_full.image_paths),
+                "exclusion_method": "last-12-node heuristic",
+                "qdq_debug_used_for_exclusion": False,
                 "nodes_excluded": len(exclude_nodes),
                 "excluded_node_names": exclude_nodes,
             }
