@@ -1,10 +1,10 @@
 # AeroEdge VisDrone2019-DET Training Hyperparameters (YOLO26)
-# Consumed by notebooks/02_kaggle_train_yolo26.ipynb on Kaggle (2x T4 GPU, 4 vCPUs, 30 GB RAM).
+# Consumed by notebooks/02_colab_train_yolo26.ipynb on Google Colab (T4 GPU).
 #
 # Motivation from Phase 1 EDA (results/eda_summary.json):
 #   - 61.3% of native boxes < 32x32 px; 90.7% < 32x32 px at 640x640 (33.0% < 8x8 px)
 #   - Mean 54.4 boxes/image, P95=135, max=902 -> raise max_det above default 300
-#   - ~42x imbalance (car=158,930 vs awning-tricycle=3,778) -> mosaic + copy_paste + warmup
+#   - Pareto sweet spot: ~90-95% of 60-epoch mAP with much shorter Colab runtime
 
 dataset: "VisDrone.yaml"
 model_arch: "yolo26n.pt"
@@ -14,10 +14,10 @@ baseline_640:
   name: "yolo26n_visdrone_640"
   imgsz: 640
   epochs: 30          # Pareto sweet spot (~90-95% of 60-epoch mAP in half the time)
-  batch: 32           # Split across 2x T4 GPUs when DDP is active (16/GPU)
+  batch: 32           # Good T4 utilization for yolo26n (~5.3 MB)
   patience: 12
   max_det: 600        # Covers VisDrone dense frames well beyond default 300 (P95=135)
-  cache: "ram"        # ~8 GB total across 2 DDP ranks; fits comfortably in 30 GB RAM
+  cache: "ram"        # Fits in Colab 12.7 GB RAM; eliminates per-epoch JPEG disk I/O
   close_mosaic: 5     # Sharpen tight box regression on final 5 epochs
 
 highres_sweep:
@@ -26,10 +26,10 @@ highres_sweep:
   # SAHI tiling handles ultra-tiny objects during Deep Scan mode.
   imgsz: 960
   epochs: 15
-  batch: 16           # Split across 2x T4 GPUs when DDP is active (8/GPU)
+  batch: 16
   patience: 8
   max_det: 600
-  cache: "disk"       # DDP-safe for 2x worker RAM replication at 960px
+  cache: "disk"       # Safer for Colab 12.7 GB system RAM at 960px
   close_mosaic: 5
 
 # Shared optimization & small-target-friendly augmentation settings
@@ -43,7 +43,7 @@ common:
   seed: 42
   deterministic: true
   amp: true
-  workers: 4          # Matches Kaggle's 4 vCPUs
+  workers: 2          # Matches free Colab's 2 vCPUs (avoids thread thrashing)
 
   # Augmentations tuned for aerial / UAV views & fast CPU throughput
   hsv_h: 0.015
