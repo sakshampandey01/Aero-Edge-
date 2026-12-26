@@ -652,12 +652,28 @@ def benchmark_model(
 
     acc_with_ign = evaluate_predictions(samples, preds, ignore_regions=True)
     acc_no_ign = evaluate_predictions(samples, preds, ignore_regions=False)
+    print(
+        f"    OURS done -> no_ign={acc_no_ign['map50']:.4f}/{acc_no_ign['map50_95']:.4f} | "
+        f"with_ign={acc_with_ign['map50']:.4f}/{acc_with_ign['map50_95']:.4f} | "
+        f"P50={lat['total_p50_ms']:.1f}ms | FPS={lat['fps_sustained']:.1f}",
+        flush=True,
+    )
 
     coco_with_ign: dict[str, object] = {}
     coco_no_ign: dict[str, object] = {}
-    if run_coco_crosscheck:
-        coco_with_ign = evaluate_with_pycocotools(samples, preds, ignore_regions=True)
+    if run_coco_crosscheck and float(acc_no_ign["map50"]) > 0.01:
+        print(f"    running pycocotools cross-check (maxDets=600) ...", flush=True)
         coco_no_ign = evaluate_with_pycocotools(samples, preds, ignore_regions=False)
+        coco_with_ign = evaluate_with_pycocotools(samples, preds, ignore_regions=True)
+        print(
+            f"    COCO done -> no_ign={coco_no_ign['map50_max600']:.4f}/{coco_no_ign['map50_95_max600']:.4f} | "
+            f"with_ign={coco_with_ign['map50_max600']:.4f}/{coco_with_ign['map50_95_max600']:.4f}",
+            flush=True,
+        )
+    elif run_coco_crosscheck:
+        skip_msg = {"skipped": True, "reason": "map50 <= 0.01 (model collapsed)"}
+        coco_no_ign = dict(skip_msg)
+        coco_with_ign = dict(skip_msg)
 
     size_mb = round(model_path.stat().st_size / (1024 * 1024), 3)
 
@@ -688,7 +704,7 @@ def benchmark_model(
     coco_str = (
         f" | coco_no_ign={coco_no_ign.get('map50_max600'):.4f}/{coco_no_ign.get('map50_95_max600'):.4f}"
         f" | coco_ign={coco_with_ign.get('map50_max600'):.4f}/{coco_with_ign.get('map50_95_max600'):.4f}"
-        if run_coco_crosscheck
+        if (run_coco_crosscheck and "map50_max600" in coco_no_ign and "map50_max600" in coco_with_ign)
         else ""
     )
     print(
@@ -1079,6 +1095,15 @@ def main() -> None:
         p_no = row["pycocotools_without_ignored"]  # type: ignore[index]
         c_ig = row["with_ignored_regions"]         # type: ignore[index]
         p_ig = row["pycocotools_with_ignored"]     # type: ignore[index]
+        if "map50_max600" not in p_no or "map50_max600" not in p_ig:
+            audit_rows.append(
+                {
+                    "label": row["label"],
+                    "num_images": row["num_images"],
+                    "skipped_reason": p_no.get("reason", "skipped"),
+                }
+            )
+            continue
         d_50_no = round(float(c_no["map50"]) - float(p_no["map50_max600"]), 4)
         d_95_no = round(float(c_no["map50_95"]) - float(p_no["map50_95_max600"]), 4)
         d_50_ig = round(float(c_ig["map50"]) - float(p_ig["map50_max600"]), 4)
