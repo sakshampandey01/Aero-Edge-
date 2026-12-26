@@ -1,31 +1,33 @@
-"""Reproducible zero-PyTorch benchmarking & publication-plot suite for AeroEdge.
+"""Reproducible zero-PyTorch benchmarking & pycocotools audit suite for AeroEdge.
 
-Enforces Section 5 scientific guardrails:
-1. Mandatory 25 warm-up inferences before timing starts.
-2. Honest stage-wise latency breakdown: ``T_pre``, ``T_inf``, ``T_post``, and
-   ``T_total`` (reported as P50/P95 ms and sustained FPS).
-3. Pure-NumPy 101-point COCO-style evaluation on raw VisDrone2019-DET ``val``
-   annotations (``mAP@0.5``, ``mAP@0.5:0.95``, and ``AR_small`` for targets with
-   native area < 32x32 px).
-4. Generates publication-grade charts in ``results/``:
-   - ``benchmark_pareto.png`` (Speed/Size vs. mAP@0.5 Pareto frontier)
-   - ``benchmark_sahi_ar_small.png`` (Full-frame vs. SAHI-NMM small-object recall)
-   - ``benchmark_degradation_robustness.png`` (Haze/Noise/Blur +/- Adaptive CLAHE)
-   - ``benchmark_latency_breakdown.png`` (Stacked T_pre / T_inf / T_post P50/P95)
-   - ``benchmark_summary.json`` (Exact metrics table for IEEE brief & README)
-
-Usage:
-    python -m src.benchmark \\
-        --val-dir data/visdrone/VisDrone2019-DET-val \\
-        --max-eval-images 100
+Enforces Phase 1 honesty & evaluation standards:
+1. Evaluates on **all 548** VisDrone2019-DET ``val`` images by default (no hidden
+   60/80-image subsets anywhere; every result records ``num_images``).
+2. Headline mAP uses ``conf=0.001`` (explicitly logs ``conf_threshold``,
+   ``iou_threshold`` [NMS IoU], ``max_det``, and ``pre_nms_topk``).
+3. Parses VisDrone ignored regions (``cat == 0``, ``cat == 11``, ``score == 0``)
+   and reports **both** ``with_ignored_regions`` and ``without_ignored_regions``
+   (explicitly noting that ``without_ignored_regions`` matches Ultralytics YOLO
+   label conversion, which drops ``cat 0`` and ``cat 11``).
+4. Matches ``pycocotools``' IoU-threshold-dependent crowd/ignore rule: at each
+   IoU threshold ``t``, an unmatched detection whose ``IoF = inter / pred_area >= t``
+   with any ignored region is excluded from both TP and FP.
+5. Cross-checks against ``pycocotools.cocoeval.COCOeval`` with ``maxDets=[1,100,600]``,
+   reading ``mAP@0.5:0.95``, ``mAP@0.5``, and ``AR_small`` directly from
+   ``eval['precision']`` / ``eval['recall']`` at ``maxDets=600`` (NOT
+   ``summarize()``, which defaults to ``maxDets=100``).
+6. Mandatory 25 warm-up inferences and honest stage-wise latency breakdown
+   (``T_pre``, ``T_inf``, ``T_post``, ``T_total``).
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
+import io
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
 
@@ -41,7 +43,7 @@ from src.preprocess import ClaheConfig, apply_degradation
 from src.sahi_tiler import DetectionSet, SahiTiler
 
 # ---------------------------------------------------------------------------
-# Pure-NumPy VisDrone validation loader & COCO-style mAP / AR_small evaluator
+# Constants & data structures
 # ---------------------------------------------------------------------------
 
 IOU_THRESHOLDS = np.linspace(0.50, 0.95, 10, dtype=np.float32)
@@ -50,18 +52,23 @@ SMALL_AREA_PX = 32.0 * 32.0
 
 @dataclass(frozen=True)
 class GroundTruthSample:
-    """Single validation image paired with raw VisDrone GT boxes."""
+    """Single validation image paired with raw VisDrone valid & ignored boxes."""
 
     image_path: Path
-    boxes: np.ndarray      # (M, 4) float32 [x1, y1, x2, y2]
-    class_ids: np.ndarray  # (M,) int64 in [0, 9]
+    boxes: np.ndarray            # (M, 4) float32 [x1, y1, x2, y2] (cat 1..10, score > 0)
+    class_ids: np.ndarray        # (M,) int64 in [0, 9]
+    ignored_boxes: np.ndarray = field(
+        default_factory=lambda: np.empty((0, 4), dtype=np.float32)
+    )                            # (K, 4) float32 (cat==0, cat==11, or score==0)
+    width: int = 0
+    height: int = 0
 
 
 def load_visdrone_val_samples(
     val_dir: Path,
     max_images: int = 0,
 ) -> list[GroundTruthSample]:
-    """Load raw VisDrone2019-DET ``val`` images & annotations (excl. 0 & 11)."""
+    """Load raw VisDrone2019-DET ``val`` images, valid GT, and ignored regions."""
     img_dir = val_dir / "images"
     ann_dir = val_dir / "annotations"
     if not img_dir.exists() or not ann_dir.exists():
@@ -80,8 +87,15 @@ def load_visdrone_val_samples(
         if not img_path.exists():
             continue
 
+        img = cv2.imread(str(img_path))
+        if img is None:
+            continue
+        img_h, img_w = int(img.shape[0]), int(img.shape[1])
+
         boxes: list[list[float]] = []
         cls_ids: list[int] = []
+        ignored: list[list[float]] = []
+
         for line in ann_path.read_text(encoding="utf-8").splitlines():
             line = line.strip()
             if not line:
@@ -89,33 +103,43 @@ def load_visdrone_val_samples(
             parts = [p.strip() for p in line.split(",") if p.strip() != ""]
             if len(parts) < 8:
                 continue
-            x, y, w, h, _score, cat = map(float, parts[:6])
-            cat_i = int(cat)
-            if cat_i < 1 or cat_i > 10 or w <= 0.0 or h <= 0.0:
+            x, y, w, h, score, cat = map(float, parts[:6])
+            if w <= 0.0 or h <= 0.0:
                 continue
-            boxes.append([x, y, x + w, y + h])
-            cls_ids.append(cat_i - 1)
+            cat_i = int(cat)
+            score_i = int(score)
+            xyxy = [x, y, x + w, y + h]
+            if cat_i == 0 or cat_i == 11 or (1 <= cat_i <= 10 and score_i == 0):
+                ignored.append(xyxy)
+            elif 1 <= cat_i <= 10:
+                boxes.append(xyxy)
+                cls_ids.append(cat_i - 1)
 
-        if boxes:
-            samples.append(
-                GroundTruthSample(
-                    image_path=img_path,
-                    boxes=np.asarray(boxes, dtype=np.float32),
-                    class_ids=np.asarray(cls_ids, dtype=np.int64),
-                )
+        samples.append(
+            GroundTruthSample(
+                image_path=img_path,
+                boxes=np.asarray(boxes, dtype=np.float32)
+                if boxes
+                else np.empty((0, 4), dtype=np.float32),
+                class_ids=np.asarray(cls_ids, dtype=np.int64)
+                if cls_ids
+                else np.empty((0,), dtype=np.int64),
+                ignored_boxes=np.asarray(ignored, dtype=np.float32)
+                if ignored
+                else np.empty((0, 4), dtype=np.float32),
+                width=img_w,
+                height=img_h,
             )
-        else:
-            samples.append(
-                GroundTruthSample(
-                    image_path=img_path,
-                    boxes=np.empty((0, 4), dtype=np.float32),
-                    class_ids=np.empty((0,), dtype=np.int64),
-                )
-            )
+        )
         if max_images > 0 and len(samples) >= max_images:
             break
 
     return samples
+
+
+# ---------------------------------------------------------------------------
+# Pure-NumPy evaluator (matched to pycocotools IoU-dependent crowd rule)
+# ---------------------------------------------------------------------------
 
 
 def _iou_matrix(boxes_a: np.ndarray, boxes_b: np.ndarray) -> np.ndarray:
@@ -128,10 +152,7 @@ def _iou_matrix(boxes_a: np.ndarray, boxes_b: np.ndarray) -> np.ndarray:
     ix2 = np.minimum(boxes_a[:, None, 2], boxes_b[None, :, 2])
     iy2 = np.minimum(boxes_a[:, None, 3], boxes_b[None, :, 3])
 
-    iw = np.maximum(0.0, ix2 - ix1)
-    ih = np.maximum(0.0, iy2 - iy1)
-    inter = iw * ih
-
+    inter = np.maximum(0.0, ix2 - ix1) * np.maximum(0.0, iy2 - iy1)
     area_a = np.maximum(0.0, boxes_a[:, 2] - boxes_a[:, 0]) * np.maximum(
         0.0, boxes_a[:, 3] - boxes_a[:, 1]
     )
@@ -142,36 +163,73 @@ def _iou_matrix(boxes_a: np.ndarray, boxes_b: np.ndarray) -> np.ndarray:
     return (inter / denom).astype(np.float32)
 
 
+def _iof_vector(pred_box: np.ndarray, ignore_boxes: np.ndarray) -> np.ndarray:
+    """Compute ``IoF = intersection / pred_area`` matching ``pycocotools`` crowd IoU."""
+    if ignore_boxes.shape[0] == 0:
+        return np.empty((0,), dtype=np.float32)
+
+    ix1 = np.maximum(pred_box[0], ignore_boxes[:, 0])
+    iy1 = np.maximum(pred_box[1], ignore_boxes[:, 1])
+    ix2 = np.minimum(pred_box[2], ignore_boxes[:, 2])
+    iy2 = np.minimum(pred_box[3], ignore_boxes[:, 3])
+
+    inter = np.maximum(0.0, ix2 - ix1) * np.maximum(0.0, iy2 - iy1)
+    pred_area = float(
+        max(0.0, pred_box[2] - pred_box[0]) * max(0.0, pred_box[3] - pred_box[1])
+    )
+    if pred_area <= 1e-9:
+        return np.zeros((ignore_boxes.shape[0],), dtype=np.float32)
+    return (inter / pred_area).astype(np.float32)
+
+
 def _compute_ap_101(recalls: np.ndarray, precisions: np.ndarray) -> float:
     """COCO-style 101-point interpolated Average Precision."""
-    # Append sentinel recall 1.01 (matches Ultralytics / pycocotools) so
-    # linear interpolation at recall=1.0 retains the precision at full recall.
-    mrec = np.concatenate(([0.0], recalls, [1.01]))
+    # Exact right-side lookup matching pycocotools (searchsorted side='left').
+    # Avoids linear interpolation artifact between recall steps.
+    if recalls.size == 0:
+        return 0.0
+    mrec = np.concatenate(([0.0], recalls, [1.0]))
     mpre = np.concatenate(([1.0], precisions, [0.0]))
     mpre = np.flip(np.maximum.accumulate(np.flip(mpre)))
     recall_points = np.linspace(0.0, 1.0, 101)
-    return float(np.mean(np.interp(recall_points, mrec, mpre)))
+    q = np.zeros(101, dtype=np.float64)
+    inds = np.searchsorted(mrec, recall_points, side="left")
+    valid = inds < mpre.size
+    q[valid] = mpre[inds[valid]]
+    return float(np.mean(q))
 
 
 def evaluate_predictions(
     samples: Sequence[GroundTruthSample],
     predictions: Sequence[DetectionSet],
     num_classes: int = len(VISDRONE_CLASSES),
-) -> dict[str, float]:
-    """Compute ``mAP@0.5``, ``mAP@0.5:0.95``, and ``AR_small`` (< 32x32 px)."""
+    class_names: Sequence[str] = VISDRONE_CLASSES,
+    ignore_regions: bool = True,
+) -> dict[str, object]:
+    """Compute ``mAP@0.5``, ``mAP@0.5:0.95``, ``AR_small``, and per-class AP.
+
+    When ``ignore_regions=True``, uses the exact IoU-threshold-dependent crowd
+    rule from ``pycocotools``: at IoU threshold ``t``, an unmatched detection
+    whose ``IoF = inter / pred_area >= t`` against any ignored region is ignored
+    (neither TP nor FP).
+    """
     if len(samples) != len(predictions):
         raise ValueError("samples and predictions must have identical lengths.")
 
     ap_matrix = np.full((num_classes, len(IOU_THRESHOLDS)), np.nan, dtype=np.float64)
-
     total_small_gt = 0
     matched_small_per_iou = np.zeros(len(IOU_THRESHOLDS), dtype=np.int64)
 
-    # Pre-count small targets across dataset
     for gt in samples:
         if gt.boxes.shape[0] > 0:
             areas = (gt.boxes[:, 2] - gt.boxes[:, 0]) * (gt.boxes[:, 3] - gt.boxes[:, 1])
             total_small_gt += int(np.sum(areas < SMALL_AREA_PX))
+
+    ignored_by_img = {
+        idx: gt.ignored_boxes
+        for idx, gt in enumerate(samples)
+        if ignore_regions and gt.ignored_boxes.shape[0] > 0
+    }
 
     for cls_id in range(num_classes):
         gt_by_img: dict[int, np.ndarray] = {}
@@ -190,7 +248,6 @@ def evaluate_predictions(
         if num_gt_cls == 0:
             continue
 
-        # Gather all predictions of this class across validation images
         pred_img_idx: list[int] = []
         pred_scores: list[float] = []
         pred_boxes: list[np.ndarray] = []
@@ -215,33 +272,65 @@ def evaluate_predictions(
         pred_img_arr = np.asarray(pred_img_idx, dtype=np.int64)[order]
         pred_box_arr = np.stack(pred_boxes, axis=0)[order]
 
+        # Precompute per-prediction IoU against regular GT and IoF against ignored boxes
+        gt_ious_list: list[np.ndarray | None] = []
+        ign_iofs_list: list[float] = []
+        for p_i in range(len(order)):
+            img_i = int(pred_img_arr[p_i])
+            g_boxes = gt_by_img.get(img_i)
+            gt_ious_list.append(
+                _iou_matrix(pred_box_arr[p_i : p_i + 1], g_boxes)[0]
+                if g_boxes is not None
+                else None
+            )
+            i_boxes = ignored_by_img.get(img_i)
+            if i_boxes is not None:
+                ign_iofs_list.append(float(np.max(_iof_vector(pred_box_arr[p_i], i_boxes))))
+            else:
+                ign_iofs_list.append(0.0)
+
         for t_idx, iou_thr in enumerate(IOU_THRESHOLDS):
+            thr_f = float(iou_thr)
             matched_flags = {
                 idx: np.zeros(boxes.shape[0], dtype=bool)
                 for idx, boxes in gt_by_img.items()
             }
-            tp = np.zeros(len(order), dtype=np.float64)
-            fp = np.zeros(len(order), dtype=np.float64)
+            tp_list: list[float] = []
+            fp_list: list[float] = []
 
             for p_i in range(len(order)):
                 img_i = int(pred_img_arr[p_i])
-                gt_boxes = gt_by_img.get(img_i)
-                if gt_boxes is None:
-                    fp[p_i] = 1.0
-                    continue
-                ious = _iou_matrix(pred_box_arr[p_i : p_i + 1], gt_boxes)[0]
-                best_j = int(np.argmax(ious))
-                if ious[best_j] >= iou_thr and not matched_flags[img_i][best_j]:
-                    tp[p_i] = 1.0
-                    matched_flags[img_i][best_j] = True
-                else:
-                    fp[p_i] = 1.0
+                ious = gt_ious_list[p_i]
+                matched_gt = False
 
-            tp_cum = np.cumsum(tp)
-            fp_cum = np.cumsum(fp)
-            recalls = tp_cum / float(num_gt_cls)
-            precisions = tp_cum / np.maximum(tp_cum + fp_cum, 1e-9)
-            ap_matrix[cls_id, t_idx] = _compute_ap_101(recalls, precisions)
+                if ious is not None:
+                    # Match highest-IoU UNMATCHED regular GT (matches pycocotools)
+                    unmatched_mask = ~matched_flags[img_i]
+                    if np.any(unmatched_mask):
+                        masked_ious = np.where(unmatched_mask, ious, -1.0)
+                        best_j = int(np.argmax(masked_ious))
+                        if masked_ious[best_j] >= thr_f:
+                            matched_flags[img_i][best_j] = True
+                            matched_gt = True
+
+                if matched_gt:
+                    tp_list.append(1.0)
+                    fp_list.append(0.0)
+                elif ignore_regions and ign_iofs_list[p_i] >= thr_f:
+                    # Crowd/ignored region match at current IoU threshold -> ignore
+                    continue
+                else:
+                    tp_list.append(0.0)
+                    fp_list.append(1.0)
+
+            if not tp_list:
+                ap_matrix[cls_id, t_idx] = 0.0
+            else:
+                tp_cum = np.cumsum(np.asarray(tp_list, dtype=np.float64))
+                fp_cum = np.cumsum(np.asarray(fp_list, dtype=np.float64))
+                recalls = tp_cum / float(num_gt_cls)
+                precisions = tp_cum / np.maximum(tp_cum + fp_cum, 1e-9)
+                ap_matrix[cls_id, t_idx] = _compute_ap_101(recalls, precisions)
 
             for img_i, flags in matched_flags.items():
                 matched_small_per_iou[t_idx] += int(
@@ -264,12 +353,168 @@ def evaluate_predictions(
         else 0.0
     )
 
+    per_class_ap50: dict[str, float] = {}
+    per_class_ap50_95: dict[str, float] = {}
+    for cls_id in range(num_classes):
+        name = class_names[cls_id] if cls_id < len(class_names) else f"cls_{cls_id}"
+        if not np.isnan(ap_matrix[cls_id, 0]):
+            per_class_ap50[name] = round(float(ap_matrix[cls_id, 0]), 4)
+            per_class_ap50_95[name] = round(float(np.mean(ap_matrix[cls_id, :])), 4)
+
     return {
+        "num_images": len(samples),
+        "ignore_regions": bool(ignore_regions),
         "map50": round(map50, 4),
         "map50_95": round(map50_95, 4),
         "ar_small": round(ar_small, 4),
         "ar_small_50": round(ar_small_50, 4),
         "total_small_gt": int(total_small_gt),
+        "per_class_ap50": per_class_ap50,
+        "per_class_ap50_95": per_class_ap50_95,
+    }
+
+
+# ---------------------------------------------------------------------------
+# pycocotools independent cross-check (reads eval['precision'] at maxDets=600)
+# ---------------------------------------------------------------------------
+
+
+def evaluate_with_pycocotools(
+    samples: Sequence[GroundTruthSample],
+    predictions: Sequence[DetectionSet],
+    num_classes: int = len(VISDRONE_CLASSES),
+    class_names: Sequence[str] = VISDRONE_CLASSES,
+    ignore_regions: bool = True,
+    max_dets: tuple[int, int, int] = (1, 100, 600),
+) -> dict[str, object]:
+    """Cross-check detections using ``pycocotools.cocoeval.COCOeval``.
+
+    Reads precision/recall arrays directly from ``coco_eval.eval`` at the
+    explicit ``maxDets=600`` index (NOT ``summarize()``, which reads
+    ``maxDets=100`` for ``AP@0.5:0.95`` even when 600 is in ``maxDets``).
+    """
+    from pycocotools.coco import COCO
+    from pycocotools.cocoeval import COCOeval
+
+    images = []
+    annotations = []
+    ann_id = 1
+    for img_idx, gt in enumerate(samples):
+        img_id = img_idx + 1
+        images.append(
+            {
+                "id": img_id,
+                "width": max(1, gt.width),
+                "height": max(1, gt.height),
+                "file_name": gt.image_path.name,
+            }
+        )
+        for box, cls_id in zip(gt.boxes, gt.class_ids):
+            x1, y1, x2, y2 = map(float, box)
+            w, h = max(0.0, x2 - x1), max(0.0, y2 - y1)
+            annotations.append(
+                {
+                    "id": ann_id,
+                    "image_id": img_id,
+                    "category_id": int(cls_id),
+                    "bbox": [x1, y1, w, h],
+                    "area": w * h,
+                    "iscrowd": 0,
+                }
+            )
+            ann_id += 1
+
+        if ignore_regions and gt.ignored_boxes.shape[0] > 0:
+            # Replicate class-agnostic VisDrone ignored regions across all 10 classes
+            # because pycocotools checks iscrowd=1 only within matching category_id.
+            for ibox in gt.ignored_boxes:
+                x1, y1, x2, y2 = map(float, ibox)
+                w, h = max(0.0, x2 - x1), max(0.0, y2 - y1)
+                for c_id in range(num_classes):
+                    annotations.append(
+                        {
+                            "id": ann_id,
+                            "image_id": img_id,
+                            "category_id": c_id,
+                            "bbox": [x1, y1, w, h],
+                            "area": w * h,
+                            "iscrowd": 1,
+                        }
+                    )
+                    ann_id += 1
+
+    categories = [
+        {"id": i, "name": class_names[i] if i < len(class_names) else f"cls_{i}"}
+        for i in range(num_classes)
+    ]
+
+    coco_gt_dict = {"images": images, "annotations": annotations, "categories": categories}
+    dts = []
+    for img_idx, pred in enumerate(predictions):
+        img_id = img_idx + 1
+        for box, score, cls_id in zip(pred.boxes, pred.scores, pred.class_ids):
+            x1, y1, x2, y2 = map(float, box)
+            dts.append(
+                {
+                    "image_id": img_id,
+                    "category_id": int(cls_id),
+                    "bbox": [x1, y1, max(0.0, x2 - x1), max(0.0, y2 - y1)],
+                    "score": float(score),
+                }
+            )
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        coco_gt = COCO()
+        coco_gt.dataset = coco_gt_dict
+        coco_gt.createIndex()
+
+        if not dts:
+            return {
+                "num_images": len(samples),
+                "ignore_regions": bool(ignore_regions),
+                "map50_max600": 0.0,
+                "map50_95_max600": 0.0,
+                "ap_small_max600": 0.0,
+                "ar_small_max600": 0.0,
+                "map50_max100": 0.0,
+                "map50_95_max100": 0.0,
+            }
+
+        coco_dt = coco_gt.loadRes(dts)
+        coco_eval = COCOeval(coco_gt, coco_dt, iouType="bbox")
+        coco_eval.params.maxDets = list(max_dets)
+        coco_eval.evaluate()
+        coco_eval.accumulate()
+
+    prec = coco_eval.eval["precision"]  # [T, R, K, A, M]
+    rec = coco_eval.eval["recall"]      # [T, K, A, M]
+
+    def _safe_mean(arr: np.ndarray) -> float:
+        valid = arr[arr > -1]
+        return float(np.mean(valid)) if valid.size > 0 else 0.0
+
+    md100 = list(max_dets).index(100)
+    md600 = list(max_dets).index(600)
+    a_all, a_small = 0, 1
+
+    per_class_ap50_600: dict[str, float] = {}
+    for k in range(num_classes):
+        val = prec[0, :, k, a_all, md600]
+        if np.any(val > -1):
+            cname = class_names[k] if k < len(class_names) else f"cls_{k}"
+            per_class_ap50_600[cname] = round(_safe_mean(val), 4)
+
+    return {
+        "num_images": len(samples),
+        "ignore_regions": bool(ignore_regions),
+        "max_dets_evaluated": list(max_dets),
+        "map50_max600": round(_safe_mean(prec[0, :, :, a_all, md600]), 4),
+        "map50_95_max600": round(_safe_mean(prec[:, :, :, a_all, md600]), 4),
+        "ap_small_max600": round(_safe_mean(prec[:, :, :, a_small, md600]), 4),
+        "ar_small_max600": round(_safe_mean(rec[:, :, a_small, md600]), 4),
+        "map50_max100": round(_safe_mean(prec[0, :, :, a_all, md100]), 4),
+        "map50_95_max100": round(_safe_mean(prec[:, :, :, a_all, md100]), 4),
+        "per_class_ap50_max600": per_class_ap50_600,
     }
 
 
@@ -307,31 +552,30 @@ def _summarize_timings(
     }
 
 
-def benchmark_model(
-    label: str,
+def run_model_predictions(
     model_path: Path,
     samples: Sequence[GroundTruthSample],
     warmup_iters: int = 25,
-    conf_threshold: float = 0.05,
+    conf_threshold: float = 0.001,
     iou_threshold: float = 0.60,
+    max_det: int = 600,
+    pre_nms_topk: int = 30000,
     enable_clahe: bool = False,
     clahe_config: ClaheConfig | None = None,
     use_sahi: bool = False,
     sahi_tile_size: tuple[int, int] = (640, 640),
     sahi_overlap: float = 0.20,
     intra_op_num_threads: int | None = None,
-) -> dict[str, object]:
-    """Run warm-up + full stage-timed evaluation for one ONNX model."""
+) -> tuple[list[DetectionSet], dict[str, float], list[int]]:
+    """Run inference over ``samples`` once and return detections + stage timings."""
     detector = OnnxDetector(
         model_path=model_path,
         conf_threshold=conf_threshold,
         iou_threshold=iou_threshold,
+        max_det=max_det,
+        pre_nms_topk=pre_nms_topk,
         clahe_config=clahe_config,
         intra_op_num_threads=intra_op_num_threads,
-    )
-    print(
-        f"[bench] {label}: warming up ({warmup_iters} iters) on "
-        f"{model_path.name} ({detector.input_size[0]}x{detector.input_size[1]}) ..."
     )
     detector.warmup(warmup_iters)
 
@@ -370,27 +614,95 @@ def benchmark_model(
         post_ms.append(out.timings.post_ms)
         tot_ms.append(out.timings.total_ms)
 
-    acc = evaluate_predictions(samples, preds)
-    lat = _summarize_timings(pre_ms, inf_ms, post_ms, tot_ms)
-    size_mb = round(model_path.stat().st_size / (1024 * 1024), 3)
     input_size = list(detector.input_size)
     del detector
     gc.collect()
+    return preds, _summarize_timings(pre_ms, inf_ms, post_ms, tot_ms), input_size
 
-    result = {
+
+def benchmark_model(
+    label: str,
+    model_path: Path,
+    samples: Sequence[GroundTruthSample],
+    warmup_iters: int = 25,
+    conf_threshold: float = 0.001,
+    iou_threshold: float = 0.60,
+    max_det: int = 600,
+    pre_nms_topk: int = 30000,
+    enable_clahe: bool = False,
+    clahe_config: ClaheConfig | None = None,
+    use_sahi: bool = False,
+    sahi_tile_size: tuple[int, int] = (640, 640),
+    sahi_overlap: float = 0.20,
+    intra_op_num_threads: int | None = None,
+    run_coco_crosscheck: bool = True,
+) -> dict[str, object]:
+    """Run warm-up, timed inference, custom eval (+/- ignored), and pycocotools check."""
+    print(
+        f"[bench] {label}: n={len(samples)}, conf={conf_threshold}, iou={iou_threshold}, "
+        f"max_det={max_det}, pre_nms_topk={pre_nms_topk}, warmup={warmup_iters} ..."
+    )
+    preds, lat, input_size = run_model_predictions(
+        model_path=model_path,
+        samples=samples,
+        warmup_iters=warmup_iters,
+        conf_threshold=conf_threshold,
+        iou_threshold=iou_threshold,
+        max_det=max_det,
+        pre_nms_topk=pre_nms_topk,
+        enable_clahe=enable_clahe,
+        clahe_config=clahe_config,
+        use_sahi=use_sahi,
+        sahi_tile_size=sahi_tile_size,
+        sahi_overlap=sahi_overlap,
+        intra_op_num_threads=intra_op_num_threads,
+    )
+
+    acc_with_ign = evaluate_predictions(samples, preds, ignore_regions=True)
+    acc_no_ign = evaluate_predictions(samples, preds, ignore_regions=False)
+
+    coco_with_ign: dict[str, object] = {}
+    coco_no_ign: dict[str, object] = {}
+    if run_coco_crosscheck:
+        coco_with_ign = evaluate_with_pycocotools(samples, preds, ignore_regions=True)
+        coco_no_ign = evaluate_with_pycocotools(samples, preds, ignore_regions=False)
+
+    size_mb = round(model_path.stat().st_size / (1024 * 1024), 3)
+
+    result: dict[str, object] = {
         "label": label,
         "model_path": str(model_path),
         "input_size": input_size,
         "size_mb": size_mb,
+        "num_images": len(samples),
+        "conf_threshold": conf_threshold,
+        "iou_threshold": iou_threshold,
+        "max_det": max_det,
+        "pre_nms_topk": pre_nms_topk,
         "use_sahi": use_sahi,
         "enable_clahe": enable_clahe,
-        **acc,
+        # Headline metrics (no ignored regions -> matches Ultralytics YOLO format)
+        "map50": acc_no_ign["map50"],
+        "map50_95": acc_no_ign["map50_95"],
+        "ar_small": acc_no_ign["ar_small"],
+        "ar_small_50": acc_no_ign["ar_small_50"],
+        "total_small_gt": acc_no_ign["total_small_gt"],
+        "without_ignored_regions": acc_no_ign,
+        "with_ignored_regions": acc_with_ign,
+        "pycocotools_without_ignored": coco_no_ign,
+        "pycocotools_with_ignored": coco_with_ign,
         **lat,
     }
+    coco_str = (
+        f" | coco_no_ign={coco_no_ign.get('map50_max600'):.4f}/{coco_no_ign.get('map50_95_max600'):.4f}"
+        f" | coco_ign={coco_with_ign.get('map50_max600'):.4f}/{coco_with_ign.get('map50_95_max600'):.4f}"
+        if run_coco_crosscheck
+        else ""
+    )
     print(
-        f"  -> mAP@0.5={acc['map50']:.4f} | mAP@0.5:0.95={acc['map50_95']:.4f} | "
-        f"AR_small={acc['ar_small']:.4f} | P50={lat['total_p50_ms']:.1f}ms | "
-        f"P95={lat['total_p95_ms']:.1f}ms | FPS={lat['fps_sustained']:.1f}"
+        f"  -> no_ign={acc_no_ign['map50']:.4f}/{acc_no_ign['map50_95']:.4f} | "
+        f"with_ign={acc_with_ign['map50']:.4f}/{acc_with_ign['map50_95']:.4f}"
+        f"{coco_str} | P50={lat['total_p50_ms']:.1f}ms | FPS={lat['fps_sustained']:.1f}"
     )
     return result
 
@@ -399,22 +711,24 @@ def benchmark_degradation_robustness(
     model_path: Path,
     samples: Sequence[GroundTruthSample],
     clahe_low_threshold: float = 0.48,
-    conf_threshold: float = 0.05,
+    conf_threshold: float = 0.001,
     iou_threshold: float = 0.60,
-    max_images: int = 80,
+    max_det: int = 600,
+    pre_nms_topk: int = 30000,
     intra_op_num_threads: int | None = None,
-) -> dict[str, list[dict[str, object]]]:
-    """Compare clean vs. hazy/blur/noise mAP@0.5 retention +/- Adaptive CLAHE."""
-    subset = list(samples[:max_images])
+) -> dict[str, object]:
+    """Compare clean vs. hazy/blur/noise mAP@0.5 retention +/- Adaptive CLAHE on ALL samples."""
     clahe_cfg = ClaheConfig(enabled=True, low_threshold=clahe_low_threshold, high_threshold=0.72)
     detector = OnnxDetector(
         model_path=model_path,
         conf_threshold=conf_threshold,
         iou_threshold=iou_threshold,
+        max_det=max_det,
+        pre_nms_topk=pre_nms_topk,
         clahe_config=clahe_cfg,
         intra_op_num_threads=intra_op_num_threads,
     )
-    detector.warmup(15)
+    detector.warmup(25)
 
     scenarios = [
         ("Clean", dict(haze_severity=0.0, blur_kernel=0, noise_sigma=0.0)),
@@ -433,7 +747,7 @@ def benchmark_degradation_robustness(
         preds_on: list[DetectionSet] = []
         alphas: list[float] = []
 
-        for idx, gt in enumerate(subset):
+        for idx, gt in enumerate(samples):
             bgr = cv2.imread(str(gt.image_path))
             if bgr is None:
                 preds_off.append(DetectionSet.empty())
@@ -448,96 +762,87 @@ def benchmark_degradation_robustness(
             preds_on.append(o_on.detections)
             alphas.append(o_on.timings.clahe_alpha)
 
-        m_off = evaluate_predictions(subset, preds_off)
-        m_on = evaluate_predictions(subset, preds_on)
-        without_clahe.append({"scenario": name, **m_off})
+        m_off = evaluate_predictions(samples, preds_off, ignore_regions=False)
+        m_on = evaluate_predictions(samples, preds_on, ignore_regions=False)
+        m_off_ign = evaluate_predictions(samples, preds_off, ignore_regions=True)
+        m_on_ign = evaluate_predictions(samples, preds_on, ignore_regions=True)
+        without_clahe.append(
+            {
+                "scenario": name,
+                "num_images": len(samples),
+                "map50": m_off["map50"],
+                "map50_95": m_off["map50_95"],
+                "ar_small": m_off["ar_small"],
+                "map50_with_ignored": m_off_ign["map50"],
+                "map50_95_with_ignored": m_off_ign["map50_95"],
+            }
+        )
         with_clahe.append(
             {
                 "scenario": name,
+                "num_images": len(samples),
                 "mean_clahe_alpha": round(float(np.mean(alphas)) if alphas else 0.0, 3),
-                **m_on,
+                "map50": m_on["map50"],
+                "map50_95": m_on["map50_95"],
+                "ar_small": m_on["ar_small"],
+                "map50_with_ignored": m_on_ign["map50"],
+                "map50_95_with_ignored": m_on_ign["map50_95"],
             }
         )
         print(
-            f"[robust] {name:10s} | Raw mAP50={m_off['map50']:.4f} | "
+            f"[robust n={len(samples)}] {name:10s} | Raw mAP50={m_off['map50']:.4f} | "
             f"+CLAHE mAP50={m_on['map50']:.4f} (α={np.mean(alphas):.2f})"
         )
 
-    return {"without_clahe": without_clahe, "with_clahe": with_clahe}
+    del detector
+    gc.collect()
+    return {
+        "num_images": len(samples),
+        "conf_threshold": conf_threshold,
+        "iou_threshold": iou_threshold,
+        "max_det": max_det,
+        "clahe_low_threshold": clahe_low_threshold,
+        "without_clahe": without_clahe,
+        "with_clahe": with_clahe,
+    }
 
 
 # ---------------------------------------------------------------------------
-# Publication-grade chart generators
+# Plot helpers
 # ---------------------------------------------------------------------------
 
 
 def _plot_pareto(
     model_rows: list[dict[str, object]],
     pt_metrics: dict[str, dict[str, float]],
+    num_images: int,
     out_path: Path,
 ) -> None:
     plt.rcParams.update({"figure.dpi": 150, "axes.grid": True, "grid.alpha": 0.25})
     fig, axes = plt.subplots(1, 2, figsize=(12.5, 4.8))
 
-    # Left: P50 Latency vs mAP@0.5
     for row in model_rows:
-        color = "#dc2626" if "int8" in str(row["label"]).lower() else "#2563eb"
-        marker = "s" if "int8" in str(row["label"]).lower() else "o"
-        axes[0].scatter(
-            float(row["total_p50_ms"]),
-            float(row["map50"]),
-            s=110,
-            color=color,
-            marker=marker,
-            zorder=4,
-        )
-        axes[0].annotate(
-            str(row["label"]),
-            (float(row["total_p50_ms"]), float(row["map50"])),
-            xytext=(6, 5),
-            textcoords="offset points",
-            fontsize=7.5,
-        )
-    axes[0].set_title("Latency vs. Accuracy (Pareto Frontier)", fontweight="bold")
+        is_int8 = "int8" in str(row["label"]).lower()
+        color = "#dc2626" if is_int8 else "#2563eb"
+        marker = "s" if is_int8 else "o"
+        axes[0].scatter(float(row["total_p50_ms"]), float(row["map50"]), s=110, color=color, marker=marker, zorder=4)
+        axes[0].annotate(str(row["label"]), (float(row["total_p50_ms"]), float(row["map50"])), xytext=(6, 5), textcoords="offset points", fontsize=7.5)
+    axes[0].set_title(f"Latency vs. mAP@0.5 (n={num_images}, no ignored)", fontweight="bold")
     axes[0].set_xlabel("End-to-End P50 Latency (ms, lower = faster)")
-    axes[0].set_ylabel("mAP@0.5 (higher = better)")
+    axes[0].set_ylabel("mAP@0.5 (conf=0.001)")
 
-    # Right: Model Size vs mAP@0.5 (including PyTorch FP32 reference lines)
     for row in model_rows:
-        color = "#dc2626" if "int8" in str(row["label"]).lower() else "#0f766e"
-        axes[1].scatter(
-            float(row["size_mb"]),
-            float(row["map50"]),
-            s=110,
-            color=color,
-            zorder=4,
-        )
-        axes[1].annotate(
-            f"{row['label']}\n({row['size_mb']:.2f} MB)",
-            (float(row["size_mb"]), float(row["map50"])),
-            xytext=(6, -6),
-            textcoords="offset points",
-            fontsize=7.5,
-        )
+        is_int8 = "int8" in str(row["label"]).lower()
+        color = "#dc2626" if is_int8 else "#0f766e"
+        axes[1].scatter(float(row["size_mb"]), float(row["map50"]), s=110, color=color, zorder=4)
+        axes[1].annotate(f"{row['label']}\n({row['size_mb']:.2f} MB)", (float(row["size_mb"]), float(row["map50"])), xytext=(6, -6), textcoords="offset points", fontsize=7.5)
     if "baseline_640" in pt_metrics:
-        axes[1].axhline(
-            float(pt_metrics["baseline_640"]["map50"]),
-            color="#64748b",
-            linestyle="--",
-            linewidth=1.1,
-            label=f"PyTorch 640 ref ({pt_metrics['baseline_640']['map50']:.3f})",
-        )
+        axes[1].axhline(float(pt_metrics["baseline_640"]["map50"]), color="#64748b", linestyle="--", linewidth=1.1, label=f"PyTorch 640 ref ({pt_metrics['baseline_640']['map50']:.3f})")
     if "highres" in pt_metrics:
-        axes[1].axhline(
-            float(pt_metrics["highres"]["map50"]),
-            color="#334155",
-            linestyle=":",
-            linewidth=1.2,
-            label=f"PyTorch 960 ref ({pt_metrics['highres']['map50']:.3f})",
-        )
-    axes[1].set_title("Model Footprint vs. Accuracy", fontweight="bold")
-    axes[1].set_xlabel("Model File Size (MB, lower = smaller)")
-    axes[1].set_ylabel("mAP@0.5")
+        axes[1].axhline(float(pt_metrics["highres"]["map50"]), color="#334155", linestyle=":", linewidth=1.2, label=f"PyTorch 960 ref ({pt_metrics['highres']['map50']:.3f})")
+    axes[1].set_title(f"Model Footprint vs. mAP@0.5 (n={num_images})", fontweight="bold")
+    axes[1].set_xlabel("Model File Size (MB)")
+    axes[1].set_ylabel("mAP@0.5 (conf=0.001)")
     axes[1].legend(fontsize=8)
 
     fig.tight_layout()
@@ -545,7 +850,7 @@ def _plot_pareto(
     plt.close(fig)
 
 
-def _plot_latency_breakdown(model_rows: list[dict[str, object]], out_path: Path) -> None:
+def _plot_latency_breakdown(model_rows: list[dict[str, object]], num_images: int, out_path: Path) -> None:
     labels = [str(r["label"]) for r in model_rows]
     pre = np.array([float(r["pre_p50_ms"]) for r in model_rows])
     inf = np.array([float(r["inf_p50_ms"]) for r in model_rows])
@@ -554,7 +859,7 @@ def _plot_latency_breakdown(model_rows: list[dict[str, object]], out_path: Path)
 
     x = np.arange(len(labels))
     fig, ax = plt.subplots(figsize=(10.5, 4.8))
-    ax.bar(x, pre, color="#f59e0b", label="T_pre (CLAHE + Letterbox + Blob)")
+    ax.bar(x, pre, color="#f59e0b", label="T_pre (Letterbox + Blob)")
     ax.bar(x, inf, bottom=pre, color="#2563eb", label="T_inf (ONNX Runtime)")
     ax.bar(x, post, bottom=pre + inf, color="#10b981", label="T_post (Decode + NMS + InvMap)")
     ax.plot(x, p95, "ko--", linewidth=1.2, markersize=5, label="Total P95 (ms)")
@@ -566,18 +871,14 @@ def _plot_latency_breakdown(model_rows: list[dict[str, object]], out_path: Path)
     ax.set_xticks(x)
     ax.set_xticklabels(labels, rotation=18, ha="right", fontsize=8.5)
     ax.set_ylabel("Latency (ms)")
-    ax.set_title("Honest Stage-Wise CPU Latency Breakdown (P50 Stack + P95)", fontweight="bold")
+    ax.set_title(f"Stage-Wise CPU Latency Breakdown (n={num_images}, P50 Stack + P95)", fontweight="bold")
     ax.legend(fontsize=8)
     fig.tight_layout()
     fig.savefig(out_path, bbox_inches="tight")
     plt.close(fig)
 
 
-def _plot_sahi_comparison(
-    full_row: dict[str, object],
-    sahi_row: dict[str, object],
-    out_path: Path,
-) -> None:
+def _plot_sahi_comparison(full_row: dict[str, object], sahi_row: dict[str, object], num_images: int, out_path: Path) -> None:
     metrics = ["mAP@0.5", "mAP@0.5:0.95", "AR_small\n(<32×32)", "AR_small@0.5\n(<32×32)"]
     keys = ["map50", "map50_95", "ar_small", "ar_small_50"]
     full_vals = [float(full_row[k]) for k in keys]
@@ -588,28 +889,24 @@ def _plot_sahi_comparison(
     fig, ax = plt.subplots(figsize=(8.6, 4.6))
     b1 = ax.bar(x - w / 2, full_vals, w, color="#64748b", label="Full-Frame 640×640")
     b2 = ax.bar(x + w / 2, sahi_vals, w, color="#0d9488", label="SAHI-NMM 640×640 (20% overlap)")
-
     for bars in (b1, b2):
         for bar in bars:
             h = bar.get_height()
             ax.text(bar.get_x() + bar.get_width() / 2, h + 0.008, f"{h:.3f}", ha="center", fontsize=8, fontweight="bold")
-
     ax.set_xticks(x)
     ax.set_xticklabels(metrics)
     ax.set_ylabel("Score")
-    ax.set_title("Small-Object Recovery: Full-Frame vs. SAHI-NMM Tiling", fontweight="bold")
+    ax.set_title(f"Full-Frame vs. SAHI-NMM Tiling (n={num_images}, no ignored)", fontweight="bold")
     ax.legend(fontsize=8.5)
     fig.tight_layout()
     fig.savefig(out_path, bbox_inches="tight")
     plt.close(fig)
 
 
-def _plot_degradation_robustness(
-    robustness: dict[str, list[dict[str, object]]],
-    out_path: Path,
-) -> None:
-    raw = robustness["without_clahe"]
-    enh = robustness["with_clahe"]
+def _plot_degradation_robustness(robustness: dict[str, object], out_path: Path) -> None:
+    raw = robustness["without_clahe"]  # type: ignore[index]
+    enh = robustness["with_clahe"]     # type: ignore[index]
+    n_imgs = int(robustness["num_images"])  # type: ignore[arg-type]
     names = [str(r["scenario"]) for r in raw]
     raw_map = [float(r["map50"]) for r in raw]
     enh_map = [float(r["map50"]) for r in enh]
@@ -618,24 +915,13 @@ def _plot_degradation_robustness(
     fig, ax = plt.subplots(figsize=(10.0, 4.6))
     ax.plot(x, raw_map, "o--", color="#64748b", linewidth=2.0, markersize=7, label="Without CLAHE")
     ax.plot(x, enh_map, "s-", color="#0284c7", linewidth=2.2, markersize=7, label="With Adaptive LAB CLAHE")
-
     for i in range(len(names)):
         delta = enh_map[i] - raw_map[i]
-        ax.annotate(
-            f"{delta:+.3f}",
-            (x[i], max(raw_map[i], enh_map[i])),
-            xytext=(0, 8),
-            textcoords="offset points",
-            ha="center",
-            fontsize=8,
-            color="#0369a1" if delta >= 0 else "#dc2626",
-            fontweight="bold",
-        )
-
+        ax.annotate(f"{delta:+.3f}", (x[i], max(raw_map[i], enh_map[i])), xytext=(0, 8), textcoords="offset points", ha="center", fontsize=8, color="#0369a1" if delta >= 0 else "#dc2626", fontweight="bold")
     ax.set_xticks(x)
     ax.set_xticklabels(names, rotation=15)
-    ax.set_ylabel("mAP@0.5")
-    ax.set_title("Degradation Robustness: Adaptive LAB CLAHE Ablation", fontweight="bold")
+    ax.set_ylabel("mAP@0.5 (conf=0.001)")
+    ax.set_title(f"Degradation Robustness: Adaptive LAB CLAHE Ablation (n={n_imgs})", fontweight="bold")
     ax.legend(fontsize=8.5)
     fig.tight_layout()
     fig.savefig(out_path, bbox_inches="tight")
@@ -648,41 +934,33 @@ def _plot_degradation_robustness(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="AeroEdge Zero-PyTorch Benchmark Suite")
-    parser.add_argument(
-        "--val-dir",
-        type=Path,
-        default=Path("data/visdrone/VisDrone2019-DET-val"),
-    )
+    parser = argparse.ArgumentParser(description="AeroEdge Full-Val Benchmark & Audit Suite")
+    parser.add_argument("--val-dir", type=Path, default=Path("data/visdrone/VisDrone2019-DET-val"))
     parser.add_argument("--models-dir", type=Path, default=Path("models"))
     parser.add_argument("--results-dir", type=Path, default=Path("results"))
-    parser.add_argument("--max-eval-images", type=int, default=120)
-    parser.add_argument("--robust-images", type=int, default=80)
+    parser.add_argument("--max-eval-images", type=int, default=0, help="0 = ALL val images (548).")
+    parser.add_argument("--robust-images", type=int, default=0, help="0 = ALL loaded val images (548).")
     parser.add_argument("--warmup", type=int, default=25)
-    parser.add_argument("--conf", type=float, default=0.05)
-    parser.add_argument("--iou", type=float, default=0.60)
+    parser.add_argument("--conf", type=float, default=0.001, help="Headline AP confidence threshold.")
+    parser.add_argument("--iou", type=float, default=0.60, help="NMS IoU threshold.")
+    parser.add_argument("--max-det", type=int, default=600)
+    parser.add_argument("--pre-nms-topk", type=int, default=30000)
     parser.add_argument("--clahe-low-threshold", type=float, default=0.48)
-    parser.add_argument(
-        "--threads",
-        type=int,
-        default=4,
-        help="ORT intra-op CPU threads (keeps laptop responsive & timings consistent).",
-    )
+    parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--skip-sahi", action="store_true")
     parser.add_argument("--skip-degradation", action="store_true")
     args = parser.parse_args()
 
     args.results_dir.mkdir(parents=True, exist_ok=True)
     samples = load_visdrone_val_samples(args.val_dir, max_images=args.max_eval_images)
-    print(f"[bench] Loaded {len(samples)} VisDrone val images from {args.val_dir}")
+    total_valid = sum(len(s.boxes) for s in samples)
+    total_ignored = sum(len(s.ignored_boxes) for s in samples)
+    print(f"[bench] Loaded {len(samples)} VisDrone val images (valid_gt={total_valid}, ignored_boxes={total_ignored})")
 
-    # Optional PyTorch reference metrics from Phase 2 manifest
     pt_metrics: dict[str, dict[str, float]] = {}
     manifest_path = args.models_dir / "export_manifest.json"
     if manifest_path.exists():
-        pt_metrics = json.loads(manifest_path.read_text(encoding="utf-8")).get(
-            "pytorch_val_metrics", {}
-        )
+        pt_metrics = json.loads(manifest_path.read_text(encoding="utf-8")).get("pytorch_val_metrics", {})
 
     candidates = [
         ("FP32 640", args.models_dir / "yolo26n_visdrone_fp32.onnx"),
@@ -690,7 +968,7 @@ def main() -> None:
         ("INT8 MinMax", args.models_dir / "yolo26n_visdrone_int8_minmax.onnx"),
         ("INT8 Entropy", args.models_dir / "yolo26n_visdrone_int8_entropy.onnx"),
         ("INT8 Percentile", args.models_dir / "yolo26n_visdrone_int8_percentile.onnx"),
-        ("INT8 Mixed", args.models_dir / "yolo26n_visdrone_int8_mixed.onnx"),
+        ("INT8 Mixed (last-12)", args.models_dir / "yolo26n_visdrone_int8_mixed.onnx"),
     ]
 
     model_rows: list[dict[str, object]] = []
@@ -703,7 +981,10 @@ def main() -> None:
                 warmup_iters=args.warmup,
                 conf_threshold=args.conf,
                 iou_threshold=args.iou,
+                max_det=args.max_det,
+                pre_nms_topk=args.pre_nms_topk,
                 intra_op_num_threads=args.threads,
+                run_coco_crosscheck=True,
             )
             model_rows.append(row)
 
@@ -711,67 +992,114 @@ def main() -> None:
         raise FileNotFoundError(f"No ONNX detection models found under {args.models_dir}.")
 
     summary: dict[str, object] = {
-        "num_eval_images": len(samples),
+        "num_images": len(samples),
+        "total_valid_gt": total_valid,
+        "total_ignored_boxes": total_ignored,
         "warmup_iters": args.warmup,
         "conf_threshold": args.conf,
         "iou_threshold": args.iou,
+        "max_det": args.max_det,
+        "pre_nms_topk": args.pre_nms_topk,
+        "ultralytics_comparable_setting": "without_ignored_regions (Ultralytics YOLO conversion drops cat=0 and cat=11)",
         "pytorch_reference_val": pt_metrics,
         "models": model_rows,
     }
 
-    _plot_pareto(model_rows, pt_metrics, args.results_dir / "benchmark_pareto.png")
-    _plot_latency_breakdown(model_rows, args.results_dir / "benchmark_latency_breakdown.png")
+    _plot_pareto(model_rows, pt_metrics, len(samples), args.results_dir / "benchmark_pareto.png")
+    _plot_latency_breakdown(model_rows, len(samples), args.results_dir / "benchmark_latency_breakdown.png")
 
     fp32_640 = args.models_dir / "yolo26n_visdrone_fp32.onnx"
     if not args.skip_sahi and fp32_640.exists():
-        sahi_samples = samples[: min(len(samples), 60)]
-        full_sub = benchmark_model(
+        # No hidden subset: uses ALL loaded samples!
+        full_all = benchmark_model(
             label="Full-Frame 640",
             model_path=fp32_640,
-            samples=sahi_samples,
+            samples=samples,
             warmup_iters=args.warmup,
             conf_threshold=args.conf,
             iou_threshold=args.iou,
+            max_det=args.max_det,
+            pre_nms_topk=args.pre_nms_topk,
             use_sahi=False,
             intra_op_num_threads=args.threads,
+            run_coco_crosscheck=True,
         )
-        sahi_sub = benchmark_model(
+        sahi_all = benchmark_model(
             label="SAHI-NMM 640",
             model_path=fp32_640,
-            samples=sahi_samples,
+            samples=samples,
             warmup_iters=args.warmup,
             conf_threshold=args.conf,
             iou_threshold=args.iou,
+            max_det=args.max_det,
+            pre_nms_topk=args.pre_nms_topk,
             use_sahi=True,
             intra_op_num_threads=args.threads,
+            run_coco_crosscheck=True,
         )
         summary["sahi_comparison"] = {
-            "num_images": len(sahi_samples),
-            "full_frame": full_sub,
-            "sahi_nmm": sahi_sub,
+            "num_images": len(samples),
+            "conf_threshold": args.conf,
+            "iou_threshold": args.iou,
+            "max_det": args.max_det,
+            "full_frame": full_all,
+            "sahi_nmm": sahi_all,
         }
-        _plot_sahi_comparison(
-            full_sub, sahi_sub, args.results_dir / "benchmark_sahi_ar_small.png"
-        )
+        _plot_sahi_comparison(full_all, sahi_all, len(samples), args.results_dir / "benchmark_sahi_ar_small.png")
 
     if not args.skip_degradation and fp32_640.exists():
+        robust_samples = samples if args.robust_images <= 0 else samples[: args.robust_images]
         robust = benchmark_degradation_robustness(
             model_path=fp32_640,
-            samples=samples,
+            samples=robust_samples,
             clahe_low_threshold=args.clahe_low_threshold,
             conf_threshold=args.conf,
             iou_threshold=args.iou,
-            max_images=min(len(samples), args.robust_images),
+            max_det=args.max_det,
+            pre_nms_topk=args.pre_nms_topk,
             intra_op_num_threads=args.threads,
         )
         summary["degradation_robustness"] = robust
-        _plot_degradation_robustness(
-            robust, args.results_dir / "benchmark_degradation_robustness.png"
+        _plot_degradation_robustness(robust, args.results_dir / "benchmark_degradation_robustness.png")
+
+    # Save audit report checking any custom-vs-pycocotools delta > 0.005
+    audit_rows = []
+    for row in model_rows:
+        c_no = row["without_ignored_regions"]      # type: ignore[index]
+        p_no = row["pycocotools_without_ignored"]  # type: ignore[index]
+        c_ig = row["with_ignored_regions"]         # type: ignore[index]
+        p_ig = row["pycocotools_with_ignored"]     # type: ignore[index]
+        d_50_no = round(float(c_no["map50"]) - float(p_no["map50_max600"]), 4)
+        d_95_no = round(float(c_no["map50_95"]) - float(p_no["map50_95_max600"]), 4)
+        d_50_ig = round(float(c_ig["map50"]) - float(p_ig["map50_max600"]), 4)
+        d_95_ig = round(float(c_ig["map50_95"]) - float(p_ig["map50_95_max600"]), 4)
+        audit_rows.append(
+            {
+                "label": row["label"],
+                "num_images": row["num_images"],
+                "delta_map50_no_ign": d_50_no,
+                "delta_map50_95_no_ign": d_95_no,
+                "delta_map50_with_ign": d_50_ig,
+                "delta_map50_95_with_ign": d_95_ig,
+                "gap_gt_0_005": any(abs(v) > 0.005 for v in (d_50_no, d_95_no, d_50_ig, d_95_ig)),
+            }
         )
+
+    audit = {
+        "num_images": len(samples),
+        "conf_threshold": args.conf,
+        "iou_threshold": args.iou,
+        "max_det": args.max_det,
+        "pre_nms_topk": args.pre_nms_topk,
+        "ultralytics_comparable_setting": "without_ignored_regions",
+        "comparisons": audit_rows,
+    }
+    (args.results_dir / "eval_audit_548.json").write_text(json.dumps(audit, indent=2), encoding="utf-8")
 
     out_json = args.results_dir / "benchmark_summary.json"
     out_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(f"[bench] Saved summary -> {out_json}")
+    print(f"[bench] Saved audit   -> {args.results_dir / 'eval_audit_548.json'}")
 
 
 if __name__ == "__main__":

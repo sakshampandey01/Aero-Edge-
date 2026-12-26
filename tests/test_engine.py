@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from src.benchmark import GroundTruthSample, evaluate_predictions
+from src.benchmark import GroundTruthSample, evaluate_predictions, evaluate_with_pycocotools
 from src.engine_onnx import (
     DOTA_OBB_CLASSES,
     VISDRONE_CLASSES,
@@ -209,3 +209,56 @@ def test_evaluate_predictions_perfect_score() -> None:
     assert metrics["map50_95"] == pytest.approx(1.0)
     assert metrics["ar_small"] == pytest.approx(1.0)
     assert metrics["total_small_gt"] == 1
+
+
+def test_ignored_regions_and_pycocotools_agreement() -> None:
+    """Custom evaluator matches pycocotools eval['precision'] at maxDets=600."""
+    gt = [
+        GroundTruthSample(
+            image_path=Path("img1.jpg"),
+            boxes=np.array(
+                [
+                    [10.0, 10.0, 50.0, 50.0],     # class 0
+                    [100.0, 100.0, 180.0, 160.0], # class 3
+                    [200.0, 200.0, 220.0, 220.0], # class 3 (small)
+                ],
+                dtype=np.float32,
+            ),
+            class_ids=np.array([0, 3, 3], dtype=np.int64),
+            ignored_boxes=np.array(
+                [
+                    [300.0, 300.0, 420.0, 420.0],  # ignored region (cat=0)
+                ],
+                dtype=np.float32,
+            ),
+            width=640,
+            height=480,
+        )
+    ]
+    preds = [
+        DetectionSet(
+            boxes=np.array(
+                [
+                    [12.0, 12.0, 50.0, 50.0],     # TP class 0 (high IoU)
+                    [100.0, 100.0, 180.0, 160.0], # TP class 3 (exact)
+                    [310.0, 310.0, 370.0, 370.0], # inside ignored box (IoF=1.0), ranked ABOVE 2nd TP
+                    [200.0, 200.0, 220.0, 220.0], # 2nd TP class 3 (small) -> affected by ignored box!
+                    [500.0, 50.0, 550.0, 100.0],  # real FP class 3
+                ],
+                dtype=np.float32,
+            ),
+            scores=np.array([0.95, 0.90, 0.85, 0.70, 0.40], dtype=np.float32),
+            class_ids=np.array([0, 3, 3, 3, 3], dtype=np.int64),
+        )
+    ]
+
+    for ign in (False, True):
+        ours = evaluate_predictions(gt, preds, ignore_regions=ign)
+        coco = evaluate_with_pycocotools(gt, preds, ignore_regions=ign)
+        assert abs(float(ours["map50"]) - float(coco["map50_max600"])) <= 0.005
+        assert abs(float(ours["map50_95"]) - float(coco["map50_95_max600"])) <= 0.005
+
+    # Ignoring the high-scoring prediction inside the ignored region must raise AP
+    ours_no = evaluate_predictions(gt, preds, ignore_regions=False)
+    ours_ig = evaluate_predictions(gt, preds, ignore_regions=True)
+    assert float(ours_ig["map50"]) > float(ours_no["map50"])

@@ -346,6 +346,7 @@ class OnnxDetector:
         conf_threshold: float = 0.25,
         iou_threshold: float = 0.45,
         max_det: int = 600,
+        pre_nms_topk: int = 3000,
         providers: Sequence[str] | None = None,
         intra_op_num_threads: int | None = None,
         clahe_config: ClaheConfig | None = None,
@@ -406,6 +407,7 @@ class OnnxDetector:
         self.conf_threshold = float(conf_threshold)
         self.iou_threshold = float(iou_threshold)
         self.max_det = int(max_det)
+        self.pre_nms_topk = int(pre_nms_topk)
 
         prep_cfg = PreprocessConfig(
             input_size=self.input_size,
@@ -449,6 +451,7 @@ class OnnxDetector:
                 conf_threshold=conf,
                 iou_threshold=iou,
                 max_det=self.max_det,
+                pre_nms_topk=self.pre_nms_topk,
             )
         else:
             dets = decode_standard_output(
@@ -457,6 +460,7 @@ class OnnxDetector:
                 conf_threshold=conf,
                 iou_threshold=iou,
                 max_det=self.max_det,
+                pre_nms_topk=self.pre_nms_topk,
             )
         t3 = time.perf_counter()
 
