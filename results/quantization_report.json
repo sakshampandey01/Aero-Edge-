@@ -1,0 +1,92 @@
+{
+  "source_model": "c:\\AeroEdge Project\\models\\yolo26n_visdrone_fp32.onnx",
+  "fp32_size_mb": 9.404,
+  "input_name": "images",
+  "input_size": [
+    640,
+    640
+  ],
+  "num_calibration_images": 250,
+  "num_histogram_calibration_images": 24,
+  "clahe_during_calibration": false,
+  "variants": {
+    "minmax": {
+      "path": "c:\\AeroEdge Project\\models\\yolo26n_visdrone_int8_minmax.onnx",
+      "size_mb": 2.942,
+      "compression_ratio": 3.2,
+      "calibration_samples": 250,
+      "nodes_excluded": 0
+    },
+    "entropy": {
+      "path": "c:\\AeroEdge Project\\models\\yolo26n_visdrone_int8_entropy.onnx",
+      "size_mb": 2.942,
+      "compression_ratio": 3.2,
+      "calibration_samples": 24,
+      "nodes_excluded": 0
+    },
+    "percentile": {
+      "path": "c:\\AeroEdge Project\\models\\yolo26n_visdrone_int8_percentile.onnx",
+      "size_mb": 2.942,
+      "compression_ratio": 3.2,
+      "calibration_samples": 24,
+      "nodes_excluded": 0
+    },
+    "mixed": {
+      "path": "c:\\AeroEdge Project\\models\\yolo26n_visdrone_int8_mixed.onnx",
+      "size_mb": 3.008,
+      "compression_ratio": 3.13,
+      "calibration_samples": 250,
+      "nodes_excluded": 12,
+      "excluded_node_names": [
+        "/model.23/Sub",
+        "/model.23/Add_1",
+        "/model.23/cv3.2/cv3.2.1/cv3.2.1.1/act/Mul",
+        "/model.23/Add_2",
+        "/model.23/Sub_1",
+        "/model.23/cv3.2/cv3.2.2/Conv",
+        "/model.23/Div_1",
+        "/model.23/Concat_2",
+        "/model.23/Concat_1",
+        "/model.23/Mul_2",
+        "/model.23/Sigmoid",
+        "/model.23/Concat_3"
+      ]
+    }
+  },
+  "qdq_loss_debug_worst_tensors": [
+    {
+      "tensor": "/model.10/m/m.0/attn/Softmax_output_0",
+      "qdq_err": 15.680098
+    },
+    {
+      "tensor": "/model.23/cv3.1/cv3.1.1/cv3.1.1.0/act/Mul_output_0",
+      "qdq_err": 16.449094
+    },
+    {
+      "tensor": "/model.23/cv3.1/cv3.1.1/cv3.1.1.1/act/Mul_output_0",
+      "qdq_err": 20.275375
+    },
+    {
+      "tensor": "/model.23/cv3.1/cv3.1.1/cv3.1.1.0/conv/Conv_output_0",
+      "qdq_err": 20.42964
+    },
+    {
+      "tensor": "/model.22/m.0/m.0.1/attn/Softmax_output_0",
+      "qdq_err": 20.658748
+    },
+    {
+      "tensor": "/model.1/conv/Conv_output_0",
+      "qdq_err": 22.010278
+    },
+    {
+      "tensor": "/model.2/cv1/conv/Conv_output_0",
+      "qdq_err": 22.112177
+    },
+    {
+      "tensor": "/model.2/cv2/conv/Conv_output_0",
+      "qdq_err": 22.544994
+    }
+  ],
+  "canonical_int8_model": "c:\\AeroEdge Project\\models\\yolo26n_visdrone_int8.onnx",
+  "canonical_source_variant": "mixed"
+}

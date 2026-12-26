@@ -1,0 +1,211 @@
+"""Smoke & contract tests for AeroEdge ONNX engine, quantizer, and evaluator."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from src.benchmark import GroundTruthSample, evaluate_predictions
+from src.engine_onnx import (
+    DOTA_OBB_CLASSES,
+    VISDRONE_CLASSES,
+    ObbDetectionSet,
+    OnnxDetector,
+    decode_obb_output,
+    decode_standard_output,
+)
+from src.preprocess import draw_obb_polygons, letterbox
+from src.quantize import verify_no_calibration_leakage
+from src.sahi_tiler import DetectionSet, SahiTiler
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+MODELS_DIR = REPO_ROOT / "models"
+
+
+# ---------------------------------------------------------------------------
+# 1. Zero-PyTorch runtime isolation guardrails
+# ---------------------------------------------------------------------------
+
+
+def test_zero_pytorch_imports_in_engine_onnx() -> None:
+    code = (
+        "import sys; import src.engine_onnx; "
+        "assert 'torch' not in sys.modules, 'torch leaked!'; "
+        "assert 'torchvision' not in sys.modules, 'torchvision leaked!'; "
+        "assert 'ultralytics' not in sys.modules, 'ultralytics leaked!'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Subprocess failed: {proc.stderr}"
+
+
+# ---------------------------------------------------------------------------
+# 2. Raw ONNX decoder unit tests
+# ---------------------------------------------------------------------------
+
+
+def test_decode_standard_output_and_nms() -> None:
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    _, meta = letterbox(frame, target_size=(640, 640))
+
+    raw = np.zeros((1, 14, 4), dtype=np.float32)
+    # Two overlapping class-3 (car) anchors -> NMS should collapse to 1
+    raw[0, :4, 0] = [320.0, 320.0, 60.0, 40.0]
+    raw[0, 4 + 3, 0] = 0.85
+    raw[0, :4, 1] = [322.0, 321.0, 60.0, 40.0]
+    raw[0, 4 + 3, 1] = 0.72
+    # One distinct class-0 (pedestrian) anchor -> preserved
+    raw[0, :4, 2] = [100.0, 260.0, 20.0, 40.0]
+    raw[0, 4 + 0, 2] = 0.65
+    # Below threshold -> dropped
+    raw[0, :4, 3] = [500.0, 300.0, 30.0, 30.0]
+    raw[0, 4 + 1, 3] = 0.10
+
+    det = decode_standard_output(raw, meta, conf_threshold=0.25, iou_threshold=0.45)
+    assert len(det) == 2
+    assert set(det.class_ids.tolist()) == {0, 3}
+    assert np.all(det.boxes[:, [0, 2]] >= 0.0) and np.all(det.boxes[:, [0, 2]] <= 1280.0)
+    assert np.all(det.boxes[:, [1, 3]] >= 0.0) and np.all(det.boxes[:, [1, 3]] <= 720.0)
+
+
+def test_decode_obb_output_preserves_angle_and_renders() -> None:
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    _, meta = letterbox(frame, target_size=(640, 640))
+
+    raw = np.zeros((1, 20, 2), dtype=np.float32)
+    raw[0, :4, 0] = [320.0, 320.0, 80.0, 24.0]
+    raw[0, 4 + 1, 0] = 0.91  # ship
+    raw[0, 19, 0] = 0.52     # ~30 deg radians
+
+    raw[0, :4, 1] = [150.0, 260.0, 40.0, 40.0]
+    raw[0, 4 + 0, 1] = 0.77  # plane
+    raw[0, 19, 1] = -0.40
+
+    obb = decode_obb_output(raw, meta, num_classes=15, conf_threshold=0.25)
+    assert isinstance(obb, ObbDetectionSet)
+    assert len(obb) == 2
+    assert obb.boxes_xywhr[0, 4] == pytest.approx(0.52, abs=1e-4)
+
+    rendered = draw_obb_polygons(frame, obb.boxes_xywhr)
+    assert rendered.shape == frame.shape
+    assert np.any(rendered != frame)
+
+
+# ---------------------------------------------------------------------------
+# 3. Live smoke tests against exported Phase 2 ONNX models
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("filename", "expected_task", "expected_size", "expected_classes"),
+    [
+        ("yolo26n_visdrone_fp32.onnx", "detect", (640, 640), VISDRONE_CLASSES),
+        ("yolo26n_visdrone_960_fp32.onnx", "detect", (960, 960), VISDRONE_CLASSES),
+        ("yolo26n_obb_dota_fp32.onnx", "obb", (640, 640), DOTA_OBB_CLASSES),
+    ],
+)
+def test_exported_onnx_models_smoke(
+    filename: str,
+    expected_task: str,
+    expected_size: tuple[int, int],
+    expected_classes: tuple[str, ...],
+) -> None:
+    model_path = MODELS_DIR / filename
+    if not model_path.exists():
+        pytest.skip(f"{filename} not present locally")
+
+    det = OnnxDetector(model_path, conf_threshold=0.25)
+    assert det.task == expected_task
+    assert det.input_size == expected_size
+    assert det.class_names == expected_classes
+
+    frame = np.full((720, 1280, 3), 120, dtype=np.uint8)
+    out = det.predict(frame, enable_clahe=True)
+    assert out.timings.pre_ms >= 0.0
+    assert out.timings.inf_ms > 0.0
+    assert out.timings.post_ms >= 0.0
+    assert out.timings.total_ms == pytest.approx(
+        out.timings.pre_ms + out.timings.inf_ms + out.timings.post_ms, abs=1e-3
+    )
+
+    if expected_task == "detect":
+        assert isinstance(out.detections, DetectionSet)
+    else:
+        assert isinstance(out.detections, ObbDetectionSet)
+
+
+def test_onnx_detector_sahi_integration() -> None:
+    model_path = MODELS_DIR / "yolo26n_visdrone_fp32.onnx"
+    if not model_path.exists():
+        pytest.skip("yolo26n_visdrone_fp32.onnx not present locally")
+
+    det = OnnxDetector(model_path, conf_threshold=0.35)
+    frame = np.full((900, 1400, 3), 110, dtype=np.uint8)
+    tiler = SahiTiler(tile_size=(640, 640), overlap_ratio=0.20)
+    out = det.predict_sahi(frame, tiler=tiler, enable_clahe=False)
+    assert isinstance(out.detections, DetectionSet)
+    assert out.timings.inf_ms > 0.0
+
+
+# ---------------------------------------------------------------------------
+# 4. Calibration leakage guardrail & pure-NumPy evaluator sanity
+# ---------------------------------------------------------------------------
+
+
+def test_calibration_leakage_guardrail(tmp_path: Path) -> None:
+    calib_dir = tmp_path / "calib"
+    val_dir = tmp_path / "val"
+    calib_dir.mkdir()
+    val_dir.mkdir()
+
+    ok_file = calib_dir / "0000001_train.jpg"
+    ok_file.write_bytes(b"img")
+    verify_no_calibration_leakage([ok_file], forbidden_dirs=[val_dir])
+
+    leaked_val = calib_dir / "overlap.jpg"
+    leaked_val.write_bytes(b"img")
+    (val_dir / "overlap.jpg").write_bytes(b"img")
+    with pytest.raises(ValueError, match="leakage"):
+        verify_no_calibration_leakage([leaked_val], forbidden_dirs=[val_dir])
+
+    leaked_test = calib_dir / "visdrone_test-dev_001.jpg"
+    leaked_test.write_bytes(b"img")
+    with pytest.raises(ValueError, match="test-dev"):
+        verify_no_calibration_leakage([leaked_test], forbidden_dirs=[val_dir])
+
+
+def test_evaluate_predictions_perfect_score() -> None:
+    gt = [
+        GroundTruthSample(
+            image_path=Path("dummy.jpg"),
+            boxes=np.array(
+                [
+                    [10.0, 10.0, 30.0, 30.0],    # 20x20 (< 32x32 small!)
+                    [100.0, 100.0, 200.0, 180.0],
+                ],
+                dtype=np.float32,
+            ),
+            class_ids=np.array([0, 3], dtype=np.int64),
+        )
+    ]
+    preds = [
+        DetectionSet(
+            boxes=gt[0].boxes.copy(),
+            scores=np.array([0.95, 0.90], dtype=np.float32),
+            class_ids=gt[0].class_ids.copy(),
+        )
+    ]
+    metrics = evaluate_predictions(gt, preds)
+    assert metrics["map50"] == pytest.approx(1.0)
+    assert metrics["map50_95"] == pytest.approx(1.0)
+    assert metrics["ar_small"] == pytest.approx(1.0)
+    assert metrics["total_small_gt"] == 1

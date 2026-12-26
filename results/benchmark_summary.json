@@ -1,0 +1,337 @@
+{
+  "num_eval_images": 60,
+  "warmup_iters": 25,
+  "conf_threshold": 0.05,
+  "iou_threshold": 0.6,
+  "pytorch_reference_val": {
+    "baseline_640": {
+      "imgsz": 640,
+      "weights_pt": "/content/aeroedge/runs/visdrone/yolo26n_visdrone_640/weights/best.pt",
+      "map50": 0.2128,
+      "map50_95": 0.1162,
+      "precision": 0.3121,
+      "recall": 0.2583
+    },
+    "highres": {
+      "imgsz": 960,
+      "weights_pt": "/content/aeroedge/runs/visdrone/yolo26n_visdrone_960/weights/best.pt",
+      "map50": 0.3765,
+      "map50_95": 0.2183,
+      "precision": 0.4875,
+      "recall": 0.3788
+    }
+  },
+  "models": [
+    {
+      "label": "FP32 640",
+      "model_path": "models\\yolo26n_visdrone_fp32.onnx",
+      "input_size": [
+        640,
+        640
+      ],
+      "size_mb": 9.404,
+      "use_sahi": false,
+      "enable_clahe": false,
+      "map50": 0.3163,
+      "map50_95": 0.2037,
+      "ar_small": 0.1188,
+      "ar_small_50": 0.3034,
+      "total_small_gt": 1582,
+      "pre_p50_ms": 6.22,
+      "pre_p95_ms": 7.73,
+      "inf_p50_ms": 30.61,
+      "inf_p95_ms": 37.76,
+      "post_p50_ms": 0.83,
+      "post_p95_ms": 1.61,
+      "total_p50_ms": 38.08,
+      "total_p95_ms": 47.88,
+      "fps_sustained": 25.87
+    },
+    {
+      "label": "FP32 960",
+      "model_path": "models\\yolo26n_visdrone_960_fp32.onnx",
+      "input_size": [
+        960,
+        960
+      ],
+      "size_mb": 9.605,
+      "use_sahi": false,
+      "enable_clahe": false,
+      "map50": 0.437,
+      "map50_95": 0.2924,
+      "ar_small": 0.2494,
+      "ar_small_50": 0.5588,
+      "total_small_gt": 1582,
+      "pre_p50_ms": 11.39,
+      "pre_p95_ms": 12.78,
+      "inf_p50_ms": 70.21,
+      "inf_p95_ms": 82.8,
+      "post_p50_ms": 1.33,
+      "post_p95_ms": 2.72,
+      "total_p50_ms": 84.03,
+      "total_p95_ms": 94.7,
+      "fps_sustained": 11.77
+    },
+    {
+      "label": "INT8 MinMax",
+      "model_path": "models\\yolo26n_visdrone_int8_minmax.onnx",
+      "input_size": [
+        640,
+        640
+      ],
+      "size_mb": 2.942,
+      "use_sahi": false,
+      "enable_clahe": false,
+      "map50": 0.0,
+      "map50_95": 0.0,
+      "ar_small": 0.0,
+      "ar_small_50": 0.0,
+      "total_small_gt": 1582,
+      "pre_p50_ms": 6.07,
+      "pre_p95_ms": 9.08,
+      "inf_p50_ms": 81.1,
+      "inf_p95_ms": 112.11,
+      "post_p50_ms": 0.36,
+      "post_p95_ms": 0.51,
+      "total_p50_ms": 88.15,
+      "total_p95_ms": 126.48,
+      "fps_sustained": 10.94
+    },
+    {
+      "label": "INT8 Entropy",
+      "model_path": "models\\yolo26n_visdrone_int8_entropy.onnx",
+      "input_size": [
+        640,
+        640
+      ],
+      "size_mb": 2.942,
+      "use_sahi": false,
+      "enable_clahe": false,
+      "map50": 0.0,
+      "map50_95": 0.0,
+      "ar_small": 0.0,
+      "ar_small_50": 0.0,
+      "total_small_gt": 1582,
+      "pre_p50_ms": 5.41,
+      "pre_p95_ms": 7.19,
+      "inf_p50_ms": 69.47,
+      "inf_p95_ms": 82.23,
+      "post_p50_ms": 0.35,
+      "post_p95_ms": 0.53,
+      "total_p50_ms": 74.88,
+      "total_p95_ms": 88.98,
+      "fps_sustained": 12.95
+    },
+    {
+      "label": "INT8 Percentile",
+      "model_path": "models\\yolo26n_visdrone_int8_percentile.onnx",
+      "input_size": [
+        640,
+        640
+      ],
+      "size_mb": 2.942,
+      "use_sahi": false,
+      "enable_clahe": false,
+      "map50": 0.0,
+      "map50_95": 0.0,
+      "ar_small": 0.0,
+      "ar_small_50": 0.0,
+      "total_small_gt": 1582,
+      "pre_p50_ms": 5.79,
+      "pre_p95_ms": 6.85,
+      "inf_p50_ms": 72.9,
+      "inf_p95_ms": 87.23,
+      "post_p50_ms": 0.34,
+      "post_p95_ms": 0.51,
+      "total_p50_ms": 78.74,
+      "total_p95_ms": 94.42,
+      "fps_sustained": 12.4
+    },
+    {
+      "label": "INT8 Mixed",
+      "model_path": "models\\yolo26n_visdrone_int8_mixed.onnx",
+      "input_size": [
+        640,
+        640
+      ],
+      "size_mb": 3.008,
+      "use_sahi": false,
+      "enable_clahe": false,
+      "map50": 0.3115,
+      "map50_95": 0.1977,
+      "ar_small": 0.1029,
+      "ar_small_50": 0.2705,
+      "total_small_gt": 1582,
+      "pre_p50_ms": 5.43,
+      "pre_p95_ms": 6.73,
+      "inf_p50_ms": 69.43,
+      "inf_p95_ms": 81.94,
+      "post_p50_ms": 0.72,
+      "post_p95_ms": 1.22,
+      "total_p50_ms": 75.91,
+      "total_p95_ms": 87.88,
+      "fps_sustained": 12.96
+    }
+  ],
+  "sahi_comparison": {
+    "num_images": 60,
+    "full_frame": {
+      "label": "Full-Frame 640",
+      "model_path": "models\\yolo26n_visdrone_fp32.onnx",
+      "input_size": [
+        640,
+        640
+      ],
+      "size_mb": 9.404,
+      "use_sahi": false,
+      "enable_clahe": false,
+      "map50": 0.3163,
+      "map50_95": 0.2037,
+      "ar_small": 0.1188,
+      "ar_small_50": 0.3034,
+      "total_small_gt": 1582,
+      "pre_p50_ms": 5.89,
+      "pre_p95_ms": 7.22,
+      "inf_p50_ms": 27.98,
+      "inf_p95_ms": 33.47,
+      "post_p50_ms": 0.87,
+      "post_p95_ms": 1.66,
+      "total_p50_ms": 35.04,
+      "total_p95_ms": 40.8,
+      "fps_sustained": 27.9
+    },
+    "sahi_nmm": {
+      "label": "SAHI-NMM 640",
+      "model_path": "models\\yolo26n_visdrone_fp32.onnx",
+      "input_size": [
+        640,
+        640
+      ],
+      "size_mb": 9.404,
+      "use_sahi": true,
+      "enable_clahe": false,
+      "map50": 0.271,
+      "map50_95": 0.1637,
+      "ar_small": 0.1245,
+      "ar_small_50": 0.3236,
+      "total_small_gt": 1582,
+      "pre_p50_ms": 34.25,
+      "pre_p95_ms": 44.68,
+      "inf_p50_ms": 198.01,
+      "inf_p95_ms": 259.14,
+      "post_p50_ms": 7.33,
+      "post_p95_ms": 26.04,
+      "total_p50_ms": 241.4,
+      "total_p95_ms": 320.66,
+      "fps_sustained": 4.65
+    }
+  },
+  "degradation_robustness": {
+    "without_clahe": [
+      {
+        "scenario": "Clean",
+        "map50": 0.2572,
+        "map50_95": 0.1596,
+        "ar_small": 0.0846,
+        "ar_small_50": 0.2192,
+        "total_small_gt": 967
+      },
+      {
+        "scenario": "Haze 0.25",
+        "map50": 0.2535,
+        "map50_95": 0.1533,
+        "ar_small": 0.0863,
+        "ar_small_50": 0.2192,
+        "total_small_gt": 967
+      },
+      {
+        "scenario": "Haze 0.45",
+        "map50": 0.2511,
+        "map50_95": 0.1498,
+        "ar_small": 0.0837,
+        "ar_small_50": 0.212,
+        "total_small_gt": 967
+      },
+      {
+        "scenario": "Haze 0.65",
+        "map50": 0.2162,
+        "map50_95": 0.1331,
+        "ar_small": 0.0624,
+        "ar_small_50": 0.1634,
+        "total_small_gt": 967
+      },
+      {
+        "scenario": "Blur k=9",
+        "map50": 0.2112,
+        "map50_95": 0.1282,
+        "ar_small": 0.0421,
+        "ar_small_50": 0.1158,
+        "total_small_gt": 967
+      },
+      {
+        "scenario": "Noise \u03c3=20",
+        "map50": 0.2346,
+        "map50_95": 0.145,
+        "ar_small": 0.0673,
+        "ar_small_50": 0.1789,
+        "total_small_gt": 967
+      }
+    ],
+    "with_clahe": [
+      {
+        "scenario": "Clean",
+        "mean_clahe_alpha": 0.023,
+        "map50": 0.2569,
+        "map50_95": 0.1595,
+        "ar_small": 0.084,
+        "ar_small_50": 0.2192,
+        "total_small_gt": 967
+      },
+      {
+        "scenario": "Haze 0.25",
+        "mean_clahe_alpha": 0.293,
+        "map50": 0.2536,
+        "map50_95": 0.1555,
+        "ar_small": 0.0848,
+        "ar_small_50": 0.2234,
+        "total_small_gt": 967
+      },
+      {
+        "scenario": "Haze 0.45",
+        "mean_clahe_alpha": 0.748,
+        "map50": 0.2681,
+        "map50_95": 0.1631,
+        "ar_small": 0.0826,
+        "ar_small_50": 0.2192,
+        "total_small_gt": 967
+      },
+      {
+        "scenario": "Haze 0.65",
+        "mean_clahe_alpha": 1.0,
+        "map50": 0.2578,
+        "map50_95": 0.1561,
+        "ar_small": 0.0844,
+        "ar_small_50": 0.2192,
+        "total_small_gt": 967
+      },
+      {
+        "scenario": "Blur k=9",
+        "mean_clahe_alpha": 0.024,
+        "map50": 0.2116,
+        "map50_95": 0.1281,
+        "ar_small": 0.0416,
+        "ar_small_50": 0.1169,
+        "total_small_gt": 967
+      },
+      {
+        "scenario": "Noise \u03c3=20",
+        "mean_clahe_alpha": 0.023,
+        "map50": 0.2345,
+        "map50_95": 0.1446,
+        "ar_small": 0.0655,
+        "ar_small_50": 0.1768,
+        "total_small_gt": 967
+      }
+    ]
+  }
+}
