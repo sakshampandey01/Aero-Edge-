@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AeroEdge — Live Split-Screen Mission Console</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+  <style>
+    body { background: #0b1120; color: #e2e8f0; }
+    .panel { background: #111827; border: 1px solid #1e293b; }
+    .badge { font-variant-numeric: tabular-nums; }
+    canvas.video-surface { width: 100%; height: auto; display: block; background: #020617; }
+  </style>
+</head>
+<body class="min-h-screen font-sans antialiased">
+  <!-- Header -->
+  <header class="border-b border-slate-800 bg-slate-950/80 backdrop-blur sticky top-0 z-20">
+    <div class="max-w-[1600px] mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <div class="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" id="ws-dot"></div>
+        <h1 class="text-lg font-bold tracking-tight text-white">AeroEdge Mission Console</h1>
+        <span class="text-xs px-2 py-0.5 rounded bg-sky-900/60 text-sky-300 border border-sky-700/50">Zero-PyTorch ONNX Runtime</span>
+        <span id="mode-pill" class="text-xs px-2 py-0.5 rounded bg-emerald-900/60 text-emerald-300 border border-emerald-700/50">INT8_MIXED+CLAHE</span>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2 text-xs">
+        <select id="source-select" class="bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 text-slate-200"></select>
+        <label class="cursor-pointer bg-slate-800 hover:bg-slate-700 border border-slate-600 rounded px-2.5 py-1.5 text-slate-200">
+          Upload Video / Tile
+          <input id="file-upload" type="file" accept=".mp4,.avi,.mov,.mkv,.webm,.jpg,.jpeg,.png,.bmp" class="hidden" />
+        </label>
+        <a href="/api/telemetry/export?format=csv" class="bg-slate-800 hover:bg-slate-700 border border-slate-600 rounded px-2.5 py-1.5 text-emerald-300">Export CSV</a>
+        <a href="/api/telemetry/export?format=json" class="bg-slate-800 hover:bg-slate-700 border border-slate-600 rounded px-2.5 py-1.5 text-sky-300">Export JSON</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-[1600px] mx-auto px-4 py-4 space-y-4">
+    <!-- Control Strip -->
+    <section class="panel rounded-xl p-3 flex flex-wrap items-center gap-3 text-xs">
+      <div class="flex items-center gap-1.5">
+        <button id="btn-play" class="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold px-3 py-1.5 rounded">Pause</button>
+        <button id="btn-step" class="bg-slate-800 hover:bg-slate-700 border border-slate-600 px-2.5 py-1.5 rounded">Step</button>
+        <button id="btn-sahi" class="bg-amber-600 hover:bg-amber-500 text-white font-semibold px-3 py-1.5 rounded">Deep Scan (SAHI)</button>
+      </div>
+
+      <div class="h-5 w-px bg-slate-700"></div>
+
+      <div class="flex flex-wrap items-center gap-3">
+        <label class="flex items-center gap-1.5 cursor-pointer">
+          <input id="chk-clahe" type="checkbox" checked class="accent-sky-400" />
+          <span>Adaptive CLAHE</span>
+        </label>
+        <label class="flex items-center gap-1.5 cursor-pointer">
+          <input id="chk-heatmap" type="checkbox" checked class="accent-orange-400" />
+          <span>Heatmap</span>
+        </label>
+        <label class="flex items-center gap-1.5 cursor-pointer">
+          <input id="chk-obb" type="checkbox" class="accent-teal-400" />
+          <span>Satellite OBB</span>
+        </label>
+      </div>
+
+      <div class="h-5 w-px bg-slate-700"></div>
+
+      <label class="flex items-center gap-2">
+        <span class="text-slate-400">Right Model</span>
+        <select id="opt-model-select" class="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-200">
+          <option value="int8_mixed">INT8 Mixed (3.01 MB)</option>
+          <option value="fp32_640">FP32 640 (9.40 MB)</option>
+          <option value="fp32_960">FP32 960 (9.61 MB)</option>
+        </select>
+      </label>
+
+      <label class="flex items-center gap-2">
+        <span class="text-slate-400">Conf</span>
+        <input id="slider-conf" type="range" min="0.05" max="0.75" step="0.05" value="0.25" class="w-20 accent-sky-400" />
+        <span id="lbl-conf" class="badge w-8 text-slate-200">0.25</span>
+      </label>
+
+      <label class="flex items-center gap-2">
+        <span class="text-slate-400">Haze</span>
+        <input id="slider-haze" type="range" min="0.00" max="0.70" step="0.05" value="0.00" class="w-20 accent-amber-400" />
+        <span id="lbl-haze" class="badge w-9 text-amber-300">0%</span>
+      </label>
+
+      <div class="ml-auto flex items-center gap-1.5">
+        <button id="btn-draw-roi" class="bg-slate-800 hover:bg-slate-700 border border-yellow-600/70 text-yellow-300 px-2.5 py-1.5 rounded">Draw ROI</button>
+        <button id="btn-clear-roi" class="bg-slate-800 hover:bg-slate-700 border border-slate-600 px-2.5 py-1.5 rounded">Clear ROI</button>
+        <button id="btn-reset" class="bg-slate-800 hover:bg-slate-700 border border-slate-600 px-2.5 py-1.5 rounded">Reset Stats</button>
+      </div>
+    </section>
+
+    <!-- Split-Screen A/B Video View -->
+    <section class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <!-- Left: Baseline FP32 -->
+      <div class="panel rounded-xl overflow-hidden">
+        <div class="px-3 py-2 border-b border-slate-800 flex items-center justify-between text-xs">
+          <div class="font-semibold text-slate-200">LEFT — Naive Baseline <span class="text-slate-400 font-normal">(FP32 640, raw frame)</span></div>
+          <div class="flex gap-2 badge">
+            <span id="left-size" class="text-slate-400">9.40 MB</span>
+            <span id="left-det" class="text-sky-300">0 det</span>
+            <span id="left-lat" class="text-amber-300">P50 -- / P95 -- ms</span>
+            <span id="left-fps" class="text-emerald-300">-- FPS</span>
+          </div>
+        </div>
+        <canvas id="canvas-left" class="video-surface"></canvas>
+      </div>
+
+      <!-- Right: Optimized INT8 + CLAHE + Analytics -->
+      <div class="panel rounded-xl overflow-hidden">
+        <div class="px-3 py-2 border-b border-slate-800 flex items-center justify-between text-xs">
+          <div class="font-semibold text-emerald-300">RIGHT — AeroEdge Optimized <span class="text-slate-400 font-normal">(CLAHE + Tracking + Heatmap + ROI)</span></div>
+          <div class="flex gap-2 badge">
+            <span id="right-size" class="text-slate-400">3.01 MB</span>
+            <span id="right-det" class="text-sky-300">0 det / 0 trk</span>
+            <span id="right-lat" class="text-amber-300">P50 -- / P95 -- ms</span>
+            <span id="right-fps" class="text-emerald-300">-- FPS</span>
+          </div>
+        </div>
+        <div class="relative">
+          <canvas id="canvas-right" class="video-surface cursor-crosshair"></canvas>
+          <div id="roi-hint" class="hidden absolute top-2 left-2 text-[11px] bg-yellow-950/90 text-yellow-200 border border-yellow-600 rounded px-2 py-1">
+            Click 3+ polygon vertices on this feed, then click "Finish ROI"
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Bottom Analytics Row -->
+    <section class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+      <div class="panel rounded-xl p-3">
+        <div class="flex items-center justify-between mb-2">
+          <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-400">Stage Latency (ms) — Baseline vs. Optimized</h2>
+          <span id="clahe-badge" class="text-[11px] text-sky-300 badge">haze=0.00 | α=0.00</span>
+        </div>
+        <div class="h-44"><canvas id="chart-latency"></canvas></div>
+      </div>
+
+      <div class="panel rounded-xl p-3">
+        <div class="flex items-center justify-between mb-2">
+          <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-400">Detections per Frame</h2>
+          <span id="telemetry-count" class="text-[11px] text-slate-400 badge">0 logs buffered</span>
+        </div>
+        <div class="h-44"><canvas id="chart-counts"></canvas></div>
+      </div>
+
+      <div class="panel rounded-xl p-3 flex flex-col">
+        <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">Geofence Intrusion &amp; Dwell Alerts</h2>
+        <div id="alert-feed" class="flex-1 overflow-y-auto max-h-44 space-y-1.5 text-xs pr-1">
+          <div class="text-slate-500 italic">No active geofence alerts yet.</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
