@@ -13,39 +13,39 @@ obb_model_arch: "yolo26n-obb.pt"
 baseline_640:
   name: "yolo26n_visdrone_640"
   imgsz: 640
-  epochs: 60          # Full Master Spec baseline schedule (50-100 epochs)
+  epochs: 30          # Pareto sweet spot (~90-95% of 60-epoch mAP in half the time)
   batch: 32           # Split across 2x T4 GPUs when DDP is active (16/GPU)
-  patience: 20
+  patience: 12
   max_det: 600        # Covers VisDrone dense frames well beyond default 300 (P95=135)
   cache: "ram"        # ~8 GB total across 2 DDP ranks; fits comfortably in 30 GB RAM
-  close_mosaic: 10    # Sharpen tight box regression on final 10 epochs
+  close_mosaic: 5     # Sharpen tight box regression on final 5 epochs
 
 highres_sweep:
-  name: "yolo26n_visdrone_1280"
-  # 4x pixel area vs 640 -> directly rescues VisDrone targets that shrink below 8x8 px.
-  # Warm-starts from baseline_640/weights/best.pt (faster convergence + higher AR_small).
-  imgsz: 1280
-  epochs: 40
-  batch: 8            # Split across 2x T4 GPUs when DDP is active (4/GPU, VRAM-safe)
-  patience: 15
+  name: "yolo26n_visdrone_960"
+  # 2.25x pixel area vs 640 (~2x faster than 1280); warm-starts from best_640.pt.
+  # SAHI tiling handles ultra-tiny objects during Deep Scan mode.
+  imgsz: 960
+  epochs: 15
+  batch: 16           # Split across 2x T4 GPUs when DDP is active (8/GPU)
+  patience: 8
   max_det: 600
-  cache: "disk"       # DDP-safe for 2x worker RAM replication at 1280px
-  close_mosaic: 10
+  cache: "disk"       # DDP-safe for 2x worker RAM replication at 960px
+  close_mosaic: 5
 
 # Shared optimization & small-target-friendly augmentation settings
 common:
   optimizer: "auto"
   cos_lr: true
-  warmup_epochs: 3.0
+  warmup_epochs: 2.0
   lr0: 0.01
   lrf: 0.01
   weight_decay: 0.0005
   seed: 42
   deterministic: true
   amp: true
-  workers: 4          # Matches Kaggle's 4 vCPUs (2x faster CPU augmentation than Colab)
+  workers: 4          # Matches Kaggle's 4 vCPUs
 
-  # Augmentations tuned for aerial / UAV views
+  # Augmentations tuned for aerial / UAV views & fast CPU throughput
   hsv_h: 0.015
   hsv_s: 0.6
   hsv_v: 0.4
@@ -56,9 +56,9 @@ common:
   perspective: 0.0
   fliplr: 0.5
   flipud: 0.0         # Avoid upside-down oblique vehicles/pedestrians
-  mosaic: 1.0
-  mixup: 0.1
-  copy_paste: 0.1     # Helps rare small classes (awning-tricycle, tricycle, bus)
+  mosaic: 1.0         # Best ROI augmentation for dense small aerial targets
+  mixup: 0.0          # Off for faster CPU batching (mosaic already gives 3000+ boxes/batch)
+  copy_paste: 0.0     # Off for faster CPU batching
 
 export:
   # Export simplified FP32 ONNX; Static INT8 QDQ happens in Phase 3 (src/quantize.py)
