@@ -262,3 +262,47 @@ def test_ignored_regions_and_pycocotools_agreement() -> None:
     ours_no = evaluate_predictions(gt, preds, ignore_regions=False)
     ours_ig = evaluate_predictions(gt, preds, ignore_regions=True)
     assert float(ours_ig["map50"]) > float(ours_no["map50"])
+
+
+def test_ignored_region_iou_threshold_boundary() -> None:
+    """IoF=0.65 box must be ignored at t=0.50/0.60 and penalized as FP at t>=0.70."""
+    gt = [
+        GroundTruthSample(
+            image_path=Path("img_b.jpg"),
+            boxes=np.array(
+                [
+                    [0.0, 0.0, 40.0, 40.0],    # TP #1
+                    [100.0, 0.0, 140.0, 40.0], # TP #2 (ranked below partial-ignore box)
+                ],
+                dtype=np.float32,
+            ),
+            class_ids=np.array([3, 3], dtype=np.int64),
+            # Ignored box covers x=[200..265], y=[200..300] (65% of pred [200..300, 200..300])
+            ignored_boxes=np.array([[200.0, 200.0, 265.0, 300.0]], dtype=np.float32),
+            width=400,
+            height=400,
+        )
+    ]
+    preds = [
+        DetectionSet(
+            boxes=np.array(
+                [
+                    [0.0, 0.0, 40.0, 40.0],     # exact TP #1 (score 0.95)
+                    [200.0, 200.0, 300.0, 300.0], # IoF=0.65 with ignored region (score 0.85)
+                    [100.0, 0.0, 140.0, 40.0],  # exact TP #2 (score 0.70)
+                ],
+                dtype=np.float32,
+            ),
+            scores=np.array([0.95, 0.85, 0.70], dtype=np.float32),
+            class_ids=np.array([3, 3, 3], dtype=np.int64),
+        )
+    ]
+
+    ours_ig = evaluate_predictions(gt, preds, ignore_regions=True)
+    coco_ig = evaluate_with_pycocotools(gt, preds, ignore_regions=True)
+    # At IoU=0.50 (IoF 0.65 >= 0.50), box is ignored -> AP@0.5 == 1.0
+    assert ours_ig["map50"] == pytest.approx(1.0)
+    assert coco_ig["map50_max600"] == pytest.approx(1.0)
+    # Across 0.50..0.95, box becomes FP at t>=0.70 -> AP@0.5:0.95 strictly < 1.0 and matches pycocotools
+    assert float(ours_ig["map50_95"]) < 1.0
+    assert abs(float(ours_ig["map50_95"]) - float(coco_ig["map50_95_max600"])) <= 0.005

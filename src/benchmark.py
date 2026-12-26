@@ -163,29 +163,25 @@ def _iou_matrix(boxes_a: np.ndarray, boxes_b: np.ndarray) -> np.ndarray:
     return (inter / denom).astype(np.float32)
 
 
-def _iof_vector(pred_box: np.ndarray, ignore_boxes: np.ndarray) -> np.ndarray:
-    """Compute ``IoF = intersection / pred_area`` matching ``pycocotools`` crowd IoU."""
-    if ignore_boxes.shape[0] == 0:
-        return np.empty((0,), dtype=np.float32)
+def _iof_matrix(pred_boxes: np.ndarray, ignore_boxes: np.ndarray) -> np.ndarray:
+    """Vectorized ``IoF = intersection / pred_area`` matrix ``(N, K)``."""
+    if pred_boxes.shape[0] == 0 or ignore_boxes.shape[0] == 0:
+        return np.zeros((pred_boxes.shape[0], ignore_boxes.shape[0]), dtype=np.float32)
 
-    ix1 = np.maximum(pred_box[0], ignore_boxes[:, 0])
-    iy1 = np.maximum(pred_box[1], ignore_boxes[:, 1])
-    ix2 = np.minimum(pred_box[2], ignore_boxes[:, 2])
-    iy2 = np.minimum(pred_box[3], ignore_boxes[:, 3])
+    ix1 = np.maximum(pred_boxes[:, None, 0], ignore_boxes[None, :, 0])
+    iy1 = np.maximum(pred_boxes[:, None, 1], ignore_boxes[None, :, 1])
+    ix2 = np.minimum(pred_boxes[:, None, 2], ignore_boxes[None, :, 2])
+    iy2 = np.minimum(pred_boxes[:, None, 3], ignore_boxes[None, :, 3])
 
     inter = np.maximum(0.0, ix2 - ix1) * np.maximum(0.0, iy2 - iy1)
-    pred_area = float(
-        max(0.0, pred_box[2] - pred_box[0]) * max(0.0, pred_box[3] - pred_box[1])
+    pred_area = np.maximum(0.0, pred_boxes[:, 2] - pred_boxes[:, 0]) * np.maximum(
+        0.0, pred_boxes[:, 3] - pred_boxes[:, 1]
     )
-    if pred_area <= 1e-9:
-        return np.zeros((ignore_boxes.shape[0],), dtype=np.float32)
-    return (inter / pred_area).astype(np.float32)
+    return (inter / np.maximum(pred_area[:, None], 1e-9)).astype(np.float32)
 
 
 def _compute_ap_101(recalls: np.ndarray, precisions: np.ndarray) -> float:
     """COCO-style 101-point interpolated Average Precision."""
-    # Exact right-side lookup matching pycocotools (searchsorted side='left').
-    # Avoids linear interpolation artifact between recall steps.
     if recalls.size == 0:
         return 0.0
     mrec = np.concatenate(([0.0], recalls, [1.0]))
@@ -206,136 +202,129 @@ def evaluate_predictions(
     class_names: Sequence[str] = VISDRONE_CLASSES,
     ignore_regions: bool = True,
 ) -> dict[str, object]:
-    """Compute ``mAP@0.5``, ``mAP@0.5:0.95``, ``AR_small``, and per-class AP.
+    """Fast per-image vectorized COCO-style evaluator matching ``pycocotools``.
 
-    When ``ignore_regions=True``, uses the exact IoU-threshold-dependent crowd
-    rule from ``pycocotools``: at IoU threshold ``t``, an unmatched detection
-    whose ``IoF = inter / pred_area >= t`` against any ignored region is ignored
-    (neither TP nor FP).
+    Uses exact IoU-threshold-dependent crowd/ignore rule: at IoU threshold ``t``,
+    an unmatched detection whose ``IoF = inter / pred_area >= t`` against any
+    ignored region is excluded from both TP and FP.
     """
     if len(samples) != len(predictions):
         raise ValueError("samples and predictions must have identical lengths.")
 
-    ap_matrix = np.full((num_classes, len(IOU_THRESHOLDS)), np.nan, dtype=np.float64)
+    num_t = len(IOU_THRESHOLDS)
+    ap_matrix = np.full((num_classes, num_t), np.nan, dtype=np.float64)
     total_small_gt = 0
-    matched_small_per_iou = np.zeros(len(IOU_THRESHOLDS), dtype=np.int64)
+    matched_small_per_iou = np.zeros(num_t, dtype=np.int64)
 
     for gt in samples:
         if gt.boxes.shape[0] > 0:
             areas = (gt.boxes[:, 2] - gt.boxes[:, 0]) * (gt.boxes[:, 3] - gt.boxes[:, 1])
             total_small_gt += int(np.sum(areas < SMALL_AREA_PX))
 
-    ignored_by_img = {
-        idx: gt.ignored_boxes
-        for idx, gt in enumerate(samples)
-        if ignore_regions and gt.ignored_boxes.shape[0] > 0
-    }
+    # Accumulate per-class matched results across images (1 vectorized matrix/img/cls)
+    cls_scores_list: list[list[np.ndarray]] = [[] for _ in range(num_classes)]
+    cls_tp_list: list[list[np.ndarray]] = [[] for _ in range(num_classes)]
+    cls_fp_list: list[list[np.ndarray]] = [[] for _ in range(num_classes)]
+    cls_gt_count = np.zeros(num_classes, dtype=np.int64)
 
-    for cls_id in range(num_classes):
-        gt_by_img: dict[int, np.ndarray] = {}
-        small_mask_by_img: dict[int, np.ndarray] = {}
-        num_gt_cls = 0
+    for img_idx, (gt, pred) in enumerate(zip(samples, predictions)):
+        has_gt = gt.boxes.shape[0] > 0
+        has_pred = len(pred) > 0
+        ign_boxes = gt.ignored_boxes if (ignore_regions and gt.ignored_boxes.shape[0] > 0) else None
 
-        for idx, gt in enumerate(samples):
-            mask = gt.class_ids == cls_id
-            if np.any(mask):
-                c_boxes = gt.boxes[mask]
-                gt_by_img[idx] = c_boxes
-                areas = (c_boxes[:, 2] - c_boxes[:, 0]) * (c_boxes[:, 3] - c_boxes[:, 1])
-                small_mask_by_img[idx] = areas < SMALL_AREA_PX
-                num_gt_cls += int(c_boxes.shape[0])
-
-        if num_gt_cls == 0:
+        if not has_gt and not has_pred:
             continue
 
-        pred_img_idx: list[int] = []
-        pred_scores: list[float] = []
-        pred_boxes: list[np.ndarray] = []
+        # Precompute class-agnostic IoF once per image when ignored boxes exist
+        pred_max_iof: np.ndarray | None = None
+        if has_pred and ign_boxes is not None:
+            pred_max_iof = np.max(_iof_matrix(pred.boxes, ign_boxes), axis=1)
 
-        for idx, pred in enumerate(predictions):
-            if len(pred) == 0:
-                continue
-            pmask = pred.class_ids == cls_id
-            if not np.any(pmask):
-                continue
-            b = pred.boxes[pmask]
-            s = pred.scores[pmask]
-            pred_img_idx.extend([idx] * int(b.shape[0]))
-            pred_scores.extend(s.tolist())
-            pred_boxes.extend(b)
+        present_classes = set()
+        if has_gt:
+            present_classes.update(int(c) for c in np.unique(gt.class_ids))
+        if has_pred:
+            present_classes.update(int(c) for c in np.unique(pred.class_ids))
 
-        if not pred_scores:
+        for cls_id in present_classes:
+            if not (0 <= cls_id < num_classes):
+                continue
+
+            g_mask = (gt.class_ids == cls_id) if has_gt else None
+            g_boxes = gt.boxes[g_mask] if (g_mask is not None and np.any(g_mask)) else None
+            n_gt = int(g_boxes.shape[0]) if g_boxes is not None else 0
+            cls_gt_count[cls_id] += n_gt
+
+            p_mask = (pred.class_ids == cls_id) if has_pred else None
+            if p_mask is None or not np.any(p_mask):
+                continue
+
+            p_boxes = pred.boxes[p_mask]
+            p_scores = pred.scores[p_mask]
+            order = np.argsort(-p_scores, kind="mergesort")
+            p_boxes = p_boxes[order]
+            p_scores = p_scores[order]
+            p_iof = pred_max_iof[p_mask][order] if pred_max_iof is not None else None
+            n_p = int(p_boxes.shape[0])
+
+            tp_mat = np.zeros((num_t, n_p), dtype=np.float64)
+            fp_mat = np.zeros((num_t, n_p), dtype=np.float64)
+
+            if g_boxes is not None:
+                iou_mat = _iou_matrix(p_boxes, g_boxes)
+                g_areas = (g_boxes[:, 2] - g_boxes[:, 0]) * (g_boxes[:, 3] - g_boxes[:, 1])
+                g_small = g_areas < SMALL_AREA_PX
+                for t_idx, thr in enumerate(IOU_THRESHOLDS):
+                    thr_f = float(thr)
+                    matched = np.zeros(n_gt, dtype=bool)
+                    for i in range(n_p):
+                        row = iou_mat[i]
+                        # Pick best unmatched regular GT
+                        best_j = -1
+                        best_iou = thr_f
+                        for j in range(n_gt):
+                            if not matched[j] and row[j] >= best_iou:
+                                best_iou = float(row[j])
+                                best_j = j
+                        if best_j >= 0:
+                            matched[best_j] = True
+                            tp_mat[t_idx, i] = 1.0
+                            if g_small[best_j]:
+                                matched_small_per_iou[t_idx] += 1
+                        elif p_iof is None or p_iof[i] < thr_f:
+                            fp_mat[t_idx, i] = 1.0
+            else:
+                if p_iof is None:
+                    fp_mat[:, :] = 1.0
+                else:
+                    for t_idx, thr in enumerate(IOU_THRESHOLDS):
+                        fp_mat[t_idx, p_iof < float(thr)] = 1.0
+
+            cls_scores_list[cls_id].append(p_scores)
+            cls_tp_list[cls_id].append(tp_mat)
+            cls_fp_list[cls_id].append(fp_mat)
+
+    for cls_id in range(num_classes):
+        n_gt = int(cls_gt_count[cls_id])
+        if n_gt == 0:
+            continue
+        if not cls_scores_list[cls_id]:
             ap_matrix[cls_id, :] = 0.0
             continue
 
-        order = np.argsort(-np.asarray(pred_scores, dtype=np.float32), kind="mergesort")
-        pred_img_arr = np.asarray(pred_img_idx, dtype=np.int64)[order]
-        pred_box_arr = np.stack(pred_boxes, axis=0)[order]
+        all_scores = np.concatenate(cls_scores_list[cls_id], axis=0)
+        all_tp = np.concatenate(cls_tp_list[cls_id], axis=1)  # (T, total_p)
+        all_fp = np.concatenate(cls_fp_list[cls_id], axis=1)  # (T, total_p)
+        sort_idx = np.argsort(-all_scores, kind="mergesort")
+        all_tp = all_tp[:, sort_idx]
+        all_fp = all_fp[:, sort_idx]
 
-        # Precompute per-prediction IoU against regular GT and IoF against ignored boxes
-        gt_ious_list: list[np.ndarray | None] = []
-        ign_iofs_list: list[float] = []
-        for p_i in range(len(order)):
-            img_i = int(pred_img_arr[p_i])
-            g_boxes = gt_by_img.get(img_i)
-            gt_ious_list.append(
-                _iou_matrix(pred_box_arr[p_i : p_i + 1], g_boxes)[0]
-                if g_boxes is not None
-                else None
-            )
-            i_boxes = ignored_by_img.get(img_i)
-            if i_boxes is not None:
-                ign_iofs_list.append(float(np.max(_iof_vector(pred_box_arr[p_i], i_boxes))))
-            else:
-                ign_iofs_list.append(0.0)
-
-        for t_idx, iou_thr in enumerate(IOU_THRESHOLDS):
-            thr_f = float(iou_thr)
-            matched_flags = {
-                idx: np.zeros(boxes.shape[0], dtype=bool)
-                for idx, boxes in gt_by_img.items()
-            }
-            tp_list: list[float] = []
-            fp_list: list[float] = []
-
-            for p_i in range(len(order)):
-                img_i = int(pred_img_arr[p_i])
-                ious = gt_ious_list[p_i]
-                matched_gt = False
-
-                if ious is not None:
-                    # Match highest-IoU UNMATCHED regular GT (matches pycocotools)
-                    unmatched_mask = ~matched_flags[img_i]
-                    if np.any(unmatched_mask):
-                        masked_ious = np.where(unmatched_mask, ious, -1.0)
-                        best_j = int(np.argmax(masked_ious))
-                        if masked_ious[best_j] >= thr_f:
-                            matched_flags[img_i][best_j] = True
-                            matched_gt = True
-
-                if matched_gt:
-                    tp_list.append(1.0)
-                    fp_list.append(0.0)
-                elif ignore_regions and ign_iofs_list[p_i] >= thr_f:
-                    # Crowd/ignored region match at current IoU threshold -> ignore
-                    continue
-                else:
-                    tp_list.append(0.0)
-                    fp_list.append(1.0)
-
-            if not tp_list:
-                ap_matrix[cls_id, t_idx] = 0.0
-            else:
-                tp_cum = np.cumsum(np.asarray(tp_list, dtype=np.float64))
-                fp_cum = np.cumsum(np.asarray(fp_list, dtype=np.float64))
-                recalls = tp_cum / float(num_gt_cls)
-                precisions = tp_cum / np.maximum(tp_cum + fp_cum, 1e-9)
-                ap_matrix[cls_id, t_idx] = _compute_ap_101(recalls, precisions)
-
-            for img_i, flags in matched_flags.items():
-                matched_small_per_iou[t_idx] += int(
-                    np.sum(flags & small_mask_by_img[img_i])
-                )
+        for t_idx in range(num_t):
+            tp_cum = np.cumsum(all_tp[t_idx])
+            fp_cum = np.cumsum(all_fp[t_idx])
+            recalls = tp_cum / float(n_gt)
+            precisions = tp_cum / np.maximum(tp_cum + fp_cum, 1e-9)
+            ap_matrix[cls_id, t_idx] = _compute_ap_101(recalls, precisions)
 
     valid_classes = ~np.isnan(ap_matrix[:, 0])
     map50 = float(np.mean(ap_matrix[valid_classes, 0])) if np.any(valid_classes) else 0.0
@@ -597,7 +586,7 @@ def run_model_predictions(
     post_ms: list[float] = []
     tot_ms: list[float] = []
 
-    for gt in samples:
+    for i_idx, gt in enumerate(samples):
         bgr = cv2.imread(str(gt.image_path))
         if bgr is None:
             preds.append(DetectionSet.empty())
@@ -613,6 +602,8 @@ def run_model_predictions(
         inf_ms.append(out.timings.inf_ms)
         post_ms.append(out.timings.post_ms)
         tot_ms.append(out.timings.total_ms)
+        if (i_idx + 1) % 100 == 0 or (i_idx + 1) == len(samples):
+            print(f"    ... {i_idx + 1}/{len(samples)} images", flush=True)
 
     input_size = list(detector.input_size)
     del detector
@@ -640,7 +631,8 @@ def benchmark_model(
     """Run warm-up, timed inference, custom eval (+/- ignored), and pycocotools check."""
     print(
         f"[bench] {label}: n={len(samples)}, conf={conf_threshold}, iou={iou_threshold}, "
-        f"max_det={max_det}, pre_nms_topk={pre_nms_topk}, warmup={warmup_iters} ..."
+        f"max_det={max_det}, pre_nms_topk={pre_nms_topk}, warmup={warmup_iters} ...",
+        flush=True,
     )
     preds, lat, input_size = run_model_predictions(
         model_path=model_path,
@@ -702,7 +694,8 @@ def benchmark_model(
     print(
         f"  -> no_ign={acc_no_ign['map50']:.4f}/{acc_no_ign['map50_95']:.4f} | "
         f"with_ign={acc_with_ign['map50']:.4f}/{acc_with_ign['map50_95']:.4f}"
-        f"{coco_str} | P50={lat['total_p50_ms']:.1f}ms | FPS={lat['fps_sustained']:.1f}"
+        f"{coco_str} | P50={lat['total_p50_ms']:.1f}ms | FPS={lat['fps_sustained']:.1f}",
+        flush=True,
     )
     return result
 
@@ -791,7 +784,8 @@ def benchmark_degradation_robustness(
         )
         print(
             f"[robust n={len(samples)}] {name:10s} | Raw mAP50={m_off['map50']:.4f} | "
-            f"+CLAHE mAP50={m_on['map50']:.4f} (α={np.mean(alphas):.2f})"
+            f"+CLAHE mAP50={m_on['map50']:.4f} (α={np.mean(alphas):.2f})",
+            flush=True,
         )
 
     del detector
@@ -933,6 +927,11 @@ def _plot_degradation_robustness(robustness: dict[str, object], out_path: Path) 
 # ---------------------------------------------------------------------------
 
 
+def _save_json(path: Path, payload: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="AeroEdge Full-Val Benchmark & Audit Suite")
     parser.add_argument("--val-dir", type=Path, default=Path("data/visdrone/VisDrone2019-DET-val"))
@@ -955,7 +954,7 @@ def main() -> None:
     samples = load_visdrone_val_samples(args.val_dir, max_images=args.max_eval_images)
     total_valid = sum(len(s.boxes) for s in samples)
     total_ignored = sum(len(s.ignored_boxes) for s in samples)
-    print(f"[bench] Loaded {len(samples)} VisDrone val images (valid_gt={total_valid}, ignored_boxes={total_ignored})")
+    print(f"[bench] Loaded {len(samples)} VisDrone val images (valid_gt={total_valid}, ignored_boxes={total_ignored})", flush=True)
 
     pt_metrics: dict[str, dict[str, float]] = {}
     manifest_path = args.models_dir / "export_manifest.json"
@@ -970,6 +969,22 @@ def main() -> None:
         ("INT8 Percentile", args.models_dir / "yolo26n_visdrone_int8_percentile.onnx"),
         ("INT8 Mixed (last-12)", args.models_dir / "yolo26n_visdrone_int8_mixed.onnx"),
     ]
+
+    out_json = args.results_dir / "benchmark_summary.json"
+    summary: dict[str, object] = {
+        "num_images": len(samples),
+        "total_valid_gt": total_valid,
+        "total_ignored_boxes": total_ignored,
+        "warmup_iters": args.warmup,
+        "conf_threshold": args.conf,
+        "iou_threshold": args.iou,
+        "max_det": args.max_det,
+        "pre_nms_topk": args.pre_nms_topk,
+        "ultralytics_comparable_setting": "without_ignored_regions (Ultralytics YOLO conversion drops cat=0 and cat=11)",
+        "pytorch_reference_val": pt_metrics,
+        "models": [],
+    }
+    _save_json(out_json, summary)
 
     model_rows: list[dict[str, object]] = []
     for label, path in candidates:
@@ -987,43 +1002,36 @@ def main() -> None:
                 run_coco_crosscheck=True,
             )
             model_rows.append(row)
+            summary["models"] = model_rows
+            _save_json(out_json, summary)  # Checkpoint after every model!
 
     if not model_rows:
         raise FileNotFoundError(f"No ONNX detection models found under {args.models_dir}.")
-
-    summary: dict[str, object] = {
-        "num_images": len(samples),
-        "total_valid_gt": total_valid,
-        "total_ignored_boxes": total_ignored,
-        "warmup_iters": args.warmup,
-        "conf_threshold": args.conf,
-        "iou_threshold": args.iou,
-        "max_det": args.max_det,
-        "pre_nms_topk": args.pre_nms_topk,
-        "ultralytics_comparable_setting": "without_ignored_regions (Ultralytics YOLO conversion drops cat=0 and cat=11)",
-        "pytorch_reference_val": pt_metrics,
-        "models": model_rows,
-    }
 
     _plot_pareto(model_rows, pt_metrics, len(samples), args.results_dir / "benchmark_pareto.png")
     _plot_latency_breakdown(model_rows, len(samples), args.results_dir / "benchmark_latency_breakdown.png")
 
     fp32_640 = args.models_dir / "yolo26n_visdrone_fp32.onnx"
     if not args.skip_sahi and fp32_640.exists():
-        # No hidden subset: uses ALL loaded samples!
-        full_all = benchmark_model(
-            label="Full-Frame 640",
-            model_path=fp32_640,
-            samples=samples,
-            warmup_iters=args.warmup,
-            conf_threshold=args.conf,
-            iou_threshold=args.iou,
-            max_det=args.max_det,
-            pre_nms_topk=args.pre_nms_topk,
-            use_sahi=False,
-            intra_op_num_threads=args.threads,
-            run_coco_crosscheck=True,
+        # Reuse FP32 640 row directly instead of re-running 548 identical inferences
+        full_all = next(
+            (r for r in model_rows if r["label"] == "FP32 640"),
+            None,
         )
+        if full_all is None:
+            full_all = benchmark_model(
+                label="Full-Frame 640",
+                model_path=fp32_640,
+                samples=samples,
+                warmup_iters=args.warmup,
+                conf_threshold=args.conf,
+                iou_threshold=args.iou,
+                max_det=args.max_det,
+                pre_nms_topk=args.pre_nms_topk,
+                use_sahi=False,
+                intra_op_num_threads=args.threads,
+                run_coco_crosscheck=True,
+            )
         sahi_all = benchmark_model(
             label="SAHI-NMM 640",
             model_path=fp32_640,
@@ -1045,6 +1053,7 @@ def main() -> None:
             "full_frame": full_all,
             "sahi_nmm": sahi_all,
         }
+        _save_json(out_json, summary)  # Checkpoint after SAHI!
         _plot_sahi_comparison(full_all, sahi_all, len(samples), args.results_dir / "benchmark_sahi_ar_small.png")
 
     if not args.skip_degradation and fp32_640.exists():
@@ -1060,6 +1069,7 @@ def main() -> None:
             intra_op_num_threads=args.threads,
         )
         summary["degradation_robustness"] = robust
+        _save_json(out_json, summary)  # Checkpoint after CLAHE robustness!
         _plot_degradation_robustness(robust, args.results_dir / "benchmark_degradation_robustness.png")
 
     # Save audit report checking any custom-vs-pycocotools delta > 0.005
