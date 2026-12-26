@@ -27,6 +27,7 @@ import contextlib
 import gc
 import io
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
@@ -676,10 +677,13 @@ def benchmark_model(
         coco_with_ign = dict(skip_msg)
 
     size_mb = round(model_path.stat().st_size / (1024 * 1024), 3)
+    stat = model_path.stat()
 
     result: dict[str, object] = {
         "label": label,
         "model_path": str(model_path),
+        "model_size_bytes": int(stat.st_size),
+        "model_mtime_ns": int(stat.st_mtime_ns),
         "input_size": input_size,
         "size_mb": size_mb,
         "num_images": len(samples),
@@ -806,11 +810,16 @@ def benchmark_degradation_robustness(
 
     del detector
     gc.collect()
+    stat = model_path.stat()
     return {
+        "model_path": str(model_path),
+        "model_size_bytes": int(stat.st_size),
+        "model_mtime_ns": int(stat.st_mtime_ns),
         "num_images": len(samples),
         "conf_threshold": conf_threshold,
         "iou_threshold": iou_threshold,
         "max_det": max_det,
+        "pre_nms_topk": pre_nms_topk,
         "clahe_low_threshold": clahe_low_threshold,
         "without_clahe": without_clahe,
         "with_clahe": with_clahe,
@@ -944,8 +953,98 @@ def _plot_degradation_robustness(robustness: dict[str, object], out_path: Path) 
 
 
 def _save_json(path: Path, payload: dict[str, object]) -> None:
+    """Atomically write JSON via temp file + fsync + os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    data = json.dumps(payload, indent=2)
+    with tmp_path.open("w", encoding="utf-8") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, path)
+
+
+def _load_json_safe(path: Path) -> dict[str, object]:
+    """Load existing summary JSON safely; return ``{}`` if missing or invalid."""
+    if not path.exists():
+        return {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else {}
+    except Exception as exc:
+        print(f"[resume] Ignoring unreadable existing JSON ({path.name}): {exc}", flush=True)
+        return {}
+
+
+def _model_row_matches(
+    row: dict[str, object],
+    model_path: Path,
+    num_images: int,
+    conf_threshold: float,
+    iou_threshold: float,
+    max_det: int,
+    pre_nms_topk: int,
+    use_sahi: bool = False,
+    enable_clahe: bool = False,
+) -> bool:
+    """Return True only when saved row matches model file and every eval setting."""
+    required_keys = (
+        "without_ignored_regions",
+        "with_ignored_regions",
+        "pycocotools_without_ignored",
+        "pycocotools_with_ignored",
+    )
+    if not all(k in row for k in required_keys):
+        return False
+    stat = model_path.stat()
+    try:
+        return (
+            Path(str(row.get("model_path", ""))).resolve() == model_path.resolve()
+            and int(row.get("model_size_bytes", -1)) == int(stat.st_size)
+            and int(row.get("model_mtime_ns", -1)) == int(stat.st_mtime_ns)
+            and int(row.get("num_images", -1)) == int(num_images)
+            and float(row.get("conf_threshold", -1.0)) == float(conf_threshold)
+            and float(row.get("iou_threshold", -1.0)) == float(iou_threshold)
+            and int(row.get("max_det", -1)) == int(max_det)
+            and int(row.get("pre_nms_topk", -1)) == int(pre_nms_topk)
+            and bool(row.get("use_sahi", False)) == bool(use_sahi)
+            and bool(row.get("enable_clahe", False)) == bool(enable_clahe)
+        )
+    except Exception:
+        return False
+
+
+def _robust_matches(
+    rob: object,
+    model_path: Path,
+    num_images: int,
+    conf_threshold: float,
+    iou_threshold: float,
+    max_det: int,
+    pre_nms_topk: int,
+    clahe_low_threshold: float,
+) -> bool:
+    if not isinstance(rob, dict):
+        return False
+    wo = rob.get("without_clahe")
+    wi = rob.get("with_clahe")
+    if not (isinstance(wo, list) and isinstance(wi, list) and len(wo) == 6 and len(wi) == 6):
+        return False
+    stat = model_path.stat()
+    try:
+        return (
+            Path(str(rob.get("model_path", ""))).resolve() == model_path.resolve()
+            and int(rob.get("model_size_bytes", -1)) == int(stat.st_size)
+            and int(rob.get("model_mtime_ns", -1)) == int(stat.st_mtime_ns)
+            and int(rob.get("num_images", -1)) == int(num_images)
+            and float(rob.get("conf_threshold", -1.0)) == float(conf_threshold)
+            and float(rob.get("iou_threshold", -1.0)) == float(iou_threshold)
+            and int(rob.get("max_det", -1)) == int(max_det)
+            and int(rob.get("pre_nms_topk", -1)) == int(pre_nms_topk)
+            and float(rob.get("clahe_low_threshold", -1.0)) == float(clahe_low_threshold)
+        )
+    except Exception:
+        return False
 
 
 def main() -> None:
@@ -962,6 +1061,7 @@ def main() -> None:
     parser.add_argument("--pre-nms-topk", type=int, default=30000)
     parser.add_argument("--clahe-low-threshold", type=float, default=0.48)
     parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--resume", action="store_true", help="Reuse matching saved sections safely.")
     parser.add_argument("--skip-sahi", action="store_true")
     parser.add_argument("--skip-degradation", action="store_true")
     args = parser.parse_args()
@@ -987,6 +1087,13 @@ def main() -> None:
     ]
 
     out_json = args.results_dir / "benchmark_summary.json"
+    existing = _load_json_safe(out_json) if args.resume else {}
+    existing_models_by_label: dict[str, dict[str, object]] = {
+        str(r.get("label", "")): r
+        for r in existing.get("models", [])  # type: ignore[union-attr]
+        if isinstance(r, dict)
+    }
+
     summary: dict[str, object] = {
         "num_images": len(samples),
         "total_valid_gt": total_valid,
@@ -1000,11 +1107,18 @@ def main() -> None:
         "pytorch_reference_val": pt_metrics,
         "models": [],
     }
-    _save_json(out_json, summary)
 
     model_rows: list[dict[str, object]] = []
     for label, path in candidates:
-        if path.exists():
+        if not path.exists():
+            continue
+        prev = existing_models_by_label.get(label)
+        if args.resume and prev is not None and _model_row_matches(
+            prev, path, len(samples), args.conf, args.iou, args.max_det, args.pre_nms_topk
+        ):
+            print(f"[resume] skipping {label} (matching saved result)", flush=True)
+            row = prev
+        else:
             row = benchmark_model(
                 label=label,
                 model_path=path,
@@ -1017,9 +1131,9 @@ def main() -> None:
                 intra_op_num_threads=args.threads,
                 run_coco_crosscheck=True,
             )
-            model_rows.append(row)
-            summary["models"] = model_rows
-            _save_json(out_json, summary)  # Checkpoint after every model!
+        model_rows.append(row)
+        summary["models"] = model_rows
+        _save_json(out_json, summary)  # Atomic checkpoint after every model!
 
     if not model_rows:
         raise FileNotFoundError(f"No ONNX detection models found under {args.models_dir}.")
@@ -1029,11 +1143,7 @@ def main() -> None:
 
     fp32_640 = args.models_dir / "yolo26n_visdrone_fp32.onnx"
     if not args.skip_sahi and fp32_640.exists():
-        # Reuse FP32 640 row directly instead of re-running 548 identical inferences
-        full_all = next(
-            (r for r in model_rows if r["label"] == "FP32 640"),
-            None,
-        )
+        full_all = next((r for r in model_rows if r["label"] == "FP32 640"), None)
         if full_all is None:
             full_all = benchmark_model(
                 label="Full-Frame 640",
@@ -1048,19 +1158,34 @@ def main() -> None:
                 intra_op_num_threads=args.threads,
                 run_coco_crosscheck=True,
             )
-        sahi_all = benchmark_model(
-            label="SAHI-NMM 640",
-            model_path=fp32_640,
-            samples=samples,
-            warmup_iters=args.warmup,
-            conf_threshold=args.conf,
-            iou_threshold=args.iou,
-            max_det=args.max_det,
-            pre_nms_topk=args.pre_nms_topk,
+        prev_sahi = existing.get("sahi_comparison")
+        prev_sahi_row = prev_sahi.get("sahi_nmm") if isinstance(prev_sahi, dict) else None
+        if args.resume and isinstance(prev_sahi_row, dict) and _model_row_matches(
+            prev_sahi_row,
+            fp32_640,
+            len(samples),
+            args.conf,
+            args.iou,
+            args.max_det,
+            args.pre_nms_topk,
             use_sahi=True,
-            intra_op_num_threads=args.threads,
-            run_coco_crosscheck=True,
-        )
+        ):
+            print("[resume] skipping SAHI-NMM 640 (matching saved result)", flush=True)
+            sahi_all = prev_sahi_row
+        else:
+            sahi_all = benchmark_model(
+                label="SAHI-NMM 640",
+                model_path=fp32_640,
+                samples=samples,
+                warmup_iters=args.warmup,
+                conf_threshold=args.conf,
+                iou_threshold=args.iou,
+                max_det=args.max_det,
+                pre_nms_topk=args.pre_nms_topk,
+                use_sahi=True,
+                intra_op_num_threads=args.threads,
+                run_coco_crosscheck=True,
+            )
         summary["sahi_comparison"] = {
             "num_images": len(samples),
             "conf_threshold": args.conf,
@@ -1069,23 +1194,37 @@ def main() -> None:
             "full_frame": full_all,
             "sahi_nmm": sahi_all,
         }
-        _save_json(out_json, summary)  # Checkpoint after SAHI!
+        _save_json(out_json, summary)  # Atomic checkpoint after SAHI!
         _plot_sahi_comparison(full_all, sahi_all, len(samples), args.results_dir / "benchmark_sahi_ar_small.png")
 
     if not args.skip_degradation and fp32_640.exists():
         robust_samples = samples if args.robust_images <= 0 else samples[: args.robust_images]
-        robust = benchmark_degradation_robustness(
-            model_path=fp32_640,
-            samples=robust_samples,
-            clahe_low_threshold=args.clahe_low_threshold,
-            conf_threshold=args.conf,
-            iou_threshold=args.iou,
-            max_det=args.max_det,
-            pre_nms_topk=args.pre_nms_topk,
-            intra_op_num_threads=args.threads,
-        )
+        prev_rob = existing.get("degradation_robustness")
+        if args.resume and _robust_matches(
+            prev_rob,
+            fp32_640,
+            len(robust_samples),
+            args.conf,
+            args.iou,
+            args.max_det,
+            args.pre_nms_topk,
+            args.clahe_low_threshold,
+        ):
+            print("[resume] skipping CLAHE degradation robustness (matching saved result)", flush=True)
+            robust = prev_rob  # type: ignore[assignment]
+        else:
+            robust = benchmark_degradation_robustness(
+                model_path=fp32_640,
+                samples=robust_samples,
+                clahe_low_threshold=args.clahe_low_threshold,
+                conf_threshold=args.conf,
+                iou_threshold=args.iou,
+                max_det=args.max_det,
+                pre_nms_topk=args.pre_nms_topk,
+                intra_op_num_threads=args.threads,
+            )
         summary["degradation_robustness"] = robust
-        _save_json(out_json, summary)  # Checkpoint after CLAHE robustness!
+        _save_json(out_json, summary)  # Atomic checkpoint after CLAHE robustness!
         _plot_degradation_robustness(robust, args.results_dir / "benchmark_degradation_robustness.png")
 
     # Save audit report checking any custom-vs-pycocotools delta > 0.005
@@ -1129,12 +1268,10 @@ def main() -> None:
         "ultralytics_comparable_setting": "without_ignored_regions",
         "comparisons": audit_rows,
     }
-    (args.results_dir / "eval_audit_548.json").write_text(json.dumps(audit, indent=2), encoding="utf-8")
-
-    out_json = args.results_dir / "benchmark_summary.json"
-    out_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    print(f"[bench] Saved summary -> {out_json}")
-    print(f"[bench] Saved audit   -> {args.results_dir / 'eval_audit_548.json'}")
+    _save_json(args.results_dir / "eval_audit_548.json", audit)
+    _save_json(out_json, summary)
+    print(f"[bench] Saved summary -> {out_json}", flush=True)
+    print(f"[bench] Saved audit   -> {args.results_dir / 'eval_audit_548.json'}", flush=True)
 
 
 if __name__ == "__main__":
