@@ -159,6 +159,13 @@ def test_fastapi_routes_smoke() -> None:
 
     status_data = asyncio.run(api_status())
     assert "models" in status_data and "sources" in status_data
+    assert status_data["opt_model_key"] == "fp32_640"
+    assert status_data["conf_threshold"] == pytest.approx(0.25)
+
+    html = Path(index_resp.path).read_text(encoding="utf-8")
+    assert "LEFT — Detection only" in html
+    assert "RIGHT — Detection + analytics" in html
+    assert 'value="fp32_640" selected' in html
 
     json_resp = asyncio.run(export_telemetry(format="json"))
     assert json_resp.status_code == 200

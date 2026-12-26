@@ -42,7 +42,7 @@ degradation:
 
 # --- Reserved for Phases 2-4 ---
 inference:
-  model_path: "models/yolo26n_visdrone_int8.onnx"
+  model_path: "models/yolo26n_visdrone_fp32.onnx"
   baseline_model_path: "models/yolo26n_visdrone_fp32.onnx"
   obb_model_path: "models/yolo26n_obb_dota_fp32.onnx"
   conf_threshold: 0.25

@@ -21,7 +21,7 @@
         <div class="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" id="ws-dot"></div>
         <h1 class="text-lg font-bold tracking-tight text-white">AeroEdge Mission Console</h1>
         <span class="text-xs px-2 py-0.5 rounded bg-sky-900/60 text-sky-300 border border-sky-700/50">Zero-PyTorch ONNX Runtime</span>
-        <span id="mode-pill" class="text-xs px-2 py-0.5 rounded bg-emerald-900/60 text-emerald-300 border border-emerald-700/50">INT8_MIXED+CLAHE</span>
+        <span id="mode-pill" class="text-xs px-2 py-0.5 rounded bg-emerald-900/60 text-emerald-300 border border-emerald-700/50">FP32_640+CLAHE</span>
       </div>
 
       <div class="flex flex-wrap items-center gap-2 text-xs">
@@ -67,9 +67,9 @@
       <label class="flex items-center gap-2">
         <span class="text-slate-400">Right Model</span>
         <select id="opt-model-select" class="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-200">
-          <option value="int8_mixed">INT8 Mixed (3.01 MB)</option>
-          <option value="fp32_640">FP32 640 (9.40 MB)</option>
+          <option value="fp32_640" selected>FP32 640 (9.40 MB)</option>
           <option value="fp32_960">FP32 960 (9.61 MB)</option>
+          <option value="int8_mixed">INT8 Mixed — last-12 heuristic (3.01 MB)</option>
         </select>
       </label>
 
@@ -97,7 +97,7 @@
       <!-- Left: Baseline FP32 -->
       <div class="panel rounded-xl overflow-hidden">
         <div class="px-3 py-2 border-b border-slate-800 flex items-center justify-between text-xs">
-          <div class="font-semibold text-slate-200">LEFT — Naive Baseline <span class="text-slate-400 font-normal">(FP32 640, raw frame)</span></div>
+          <div class="font-semibold text-slate-200">LEFT — Detection only <span class="text-slate-400 font-normal">(FP32 640, raw frame)</span></div>
           <div class="flex gap-2 badge">
             <span id="left-size" class="text-slate-400">9.40 MB</span>
             <span id="left-det" class="text-sky-300">0 det</span>
@@ -111,9 +111,9 @@
       <!-- Right: Optimized INT8 + CLAHE + Analytics -->
       <div class="panel rounded-xl overflow-hidden">
         <div class="px-3 py-2 border-b border-slate-800 flex items-center justify-between text-xs">
-          <div class="font-semibold text-emerald-300">RIGHT — AeroEdge Optimized <span class="text-slate-400 font-normal">(CLAHE + Tracking + Heatmap + ROI)</span></div>
+          <div class="font-semibold text-emerald-300">RIGHT — Detection + analytics <span class="text-slate-400 font-normal">(CLAHE + Tracking + Heatmap + ROI)</span></div>
           <div class="flex gap-2 badge">
-            <span id="right-size" class="text-slate-400">3.01 MB</span>
+            <span id="right-size" class="text-slate-400">9.40 MB</span>
             <span id="right-det" class="text-sky-300">0 det / 0 trk</span>
             <span id="right-lat" class="text-amber-300">P50 -- / P95 -- ms</span>
             <span id="right-fps" class="text-emerald-300">-- FPS</span>

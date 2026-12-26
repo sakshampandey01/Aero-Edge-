@@ -129,7 +129,7 @@ class ConsoleState:
         self.enable_clahe: bool = True
         self.show_heatmap: bool = True
         self.obb_mode: bool = False
-        self.opt_model_key: str = "int8_mixed"
+        self.opt_model_key: str = "fp32_640"
         self.conf_threshold: float = 0.25
         self.haze_severity: float = 0.0
 
@@ -505,7 +505,7 @@ def _handle_control(msg: dict[str, Any]) -> str | None:
     elif action == "toggle_obb":
         state.obb_mode = bool(msg.get("value", not state.obb_mode))
     elif action == "set_opt_model":
-        key = str(msg.get("value", "int8_mixed"))
+        key = str(msg.get("value", "fp32_640"))
         if key in state.available_models():
             state.opt_model_key = key
             state.lat_hist_opt.clear()
