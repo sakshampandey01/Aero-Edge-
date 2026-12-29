@@ -1,0 +1,62 @@
+{
+  "num_images": 548,
+  "conf_threshold": 0.001,
+  "iou_threshold": 0.6,
+  "max_det": 600,
+  "pre_nms_topk": 30000,
+  "ultralytics_comparable_setting": "without_ignored_regions",
+  "ar_small_note": "ar_small_micro pools small GTs (<32x32 px) across all classes; ar_small_macro averages recall per class (matches pycocotools macro convention).",
+  "comparisons": [
+    {
+      "label": "FP32 640",
+      "num_images": 548,
+      "delta_map50_no_ign": 0.0011,
+      "delta_map50_95_no_ign": 0.003,
+      "delta_map50_with_ign": 0.0011,
+      "delta_map50_95_with_ign": 0.003,
+      "ours_ar_small_micro": 0.1536,
+      "ours_ar_small_macro": null,
+      "coco_ar_small_max600": 0.086,
+      "gap_gt_0_005": false
+    },
+    {
+      "label": "FP32 960",
+      "num_images": 548,
+      "delta_map50_no_ign": 0.0004,
+      "delta_map50_95_no_ign": 0.0015,
+      "delta_map50_with_ign": 0.0005,
+      "delta_map50_95_with_ign": 0.0014,
+      "ours_ar_small_micro": 0.2924,
+      "ours_ar_small_macro": null,
+      "coco_ar_small_max600": 0.2043,
+      "gap_gt_0_005": false
+    },
+    {
+      "label": "INT8 MinMax",
+      "num_images": 548,
+      "skipped_reason": "map50 <= 0.01 (model collapsed)"
+    },
+    {
+      "label": "INT8 Entropy",
+      "num_images": 548,
+      "skipped_reason": "map50 <= 0.01 (model collapsed)"
+    },
+    {
+      "label": "INT8 Percentile",
+      "num_images": 548,
+      "skipped_reason": "map50 <= 0.01 (model collapsed)"
+    },
+    {
+      "label": "INT8 Mixed (last-12)",
+      "num_images": 548,
+      "delta_map50_no_ign": 0.0005,
+      "delta_map50_95_no_ign": 0.0024,
+      "delta_map50_with_ign": 0.0005,
+      "delta_map50_95_with_ign": 0.0024,
+      "ours_ar_small_micro": 0.1381,
+      "ours_ar_small_macro": null,
+      "coco_ar_small_max600": 0.0723,
+      "gap_gt_0_005": false
+    }
+  ]
+}
