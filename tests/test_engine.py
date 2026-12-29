@@ -306,3 +306,62 @@ def test_ignored_region_iou_threshold_boundary() -> None:
     # Across 0.50..0.95, box becomes FP at t>=0.70 -> AP@0.5:0.95 strictly < 1.0 and matches pycocotools
     assert float(ours_ig["map50_95"]) < 1.0
     assert abs(float(ours_ig["map50_95"]) - float(coco_ig["map50_95_max600"])) <= 0.005
+
+
+def test_ar_small_micro_vs_macro() -> None:
+    """Common class with 9 hits + rare class with 1 miss -> micro=0.9, macro=0.5."""
+    boxes_common = [[i * 30.0, 0.0, i * 30.0 + 20.0, 20.0] for i in range(9)]
+    box_rare = [[0.0, 100.0, 20.0, 120.0]]
+    gt = [
+        GroundTruthSample(
+            image_path=Path("ar.jpg"),
+            boxes=np.asarray(boxes_common + box_rare, dtype=np.float32),
+            class_ids=np.asarray([3] * 9 + [7], dtype=np.int64),
+            width=400,
+            height=400,
+        )
+    ]
+    preds = [
+        DetectionSet(
+            boxes=np.asarray(boxes_common, dtype=np.float32),
+            scores=np.full((9,), 0.9, dtype=np.float32),
+            class_ids=np.full((9,), 3, dtype=np.int64),
+        )
+    ]
+    m = evaluate_predictions(gt, preds, ignore_regions=False)
+    assert m["ar_small_micro"] == pytest.approx(0.9)
+    assert m["ar_small_macro"] == pytest.approx(0.5)
+
+
+def test_predict_sahi_enforces_max_det_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """predict_sahi() must cap merged detections at self.max_det."""
+    model_path = MODELS_DIR / "yolo26n_visdrone_fp32.onnx"
+    if not model_path.exists():
+        pytest.skip("yolo26n_visdrone_fp32.onnx not present locally")
+
+    from src.engine_onnx import InferenceOutput, StageTimings
+    from src.preprocess import letterbox
+
+    det = OnnxDetector(model_path, max_det=2)
+    frame = np.zeros((900, 900, 3), dtype=np.uint8)
+    _, meta = letterbox(frame, target_size=(640, 640))
+
+    def fake_predict(bgr: np.ndarray, **_: object) -> InferenceOutput:
+        # Return 5 disjoint detections per call
+        boxes = np.array(
+            [[10 + i * 60, 10, 40 + i * 60, 40] for i in range(5)],
+            dtype=np.float32,
+        )
+        scores = np.array([0.9, 0.8, 0.7, 0.6, 0.5], dtype=np.float32)
+        cls = np.zeros((5,), dtype=np.int64)
+        return InferenceOutput(
+            detections=DetectionSet(boxes=boxes, scores=scores, class_ids=cls),
+            timings=StageTimings(0.1, 0.1, 0.1, 0.3),
+            meta=meta,
+        )
+
+    monkeypatch.setattr(det, "predict", fake_predict)
+    out = det.predict_sahi(frame, tiler=SahiTiler(tile_size=(640, 640), overlap_ratio=0.20))
+    assert isinstance(out.detections, DetectionSet)
+    assert len(out.detections) == 2
+    assert float(out.detections.scores[0]) >= float(out.detections.scores[1])

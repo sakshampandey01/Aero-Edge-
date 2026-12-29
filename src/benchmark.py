@@ -216,11 +216,18 @@ def evaluate_predictions(
     ap_matrix = np.full((num_classes, num_t), np.nan, dtype=np.float64)
     total_small_gt = 0
     matched_small_per_iou = np.zeros(num_t, dtype=np.int64)
+    cls_small_gt = np.zeros(num_classes, dtype=np.int64)
+    cls_matched_small_per_iou = np.zeros((num_classes, num_t), dtype=np.int64)
 
     for gt in samples:
         if gt.boxes.shape[0] > 0:
             areas = (gt.boxes[:, 2] - gt.boxes[:, 0]) * (gt.boxes[:, 3] - gt.boxes[:, 1])
-            total_small_gt += int(np.sum(areas < SMALL_AREA_PX))
+            s_mask = areas < SMALL_AREA_PX
+            total_small_gt += int(np.sum(s_mask))
+            for c_val in gt.class_ids[s_mask]:
+                ci = int(c_val)
+                if 0 <= ci < num_classes:
+                    cls_small_gt[ci] += 1
 
     # Accumulate per-class matched results across images (1 vectorized matrix/img/cls)
     cls_scores_list: list[list[np.ndarray]] = [[] for _ in range(num_classes)]
@@ -292,6 +299,7 @@ def evaluate_predictions(
                             tp_mat[t_idx, i] = 1.0
                             if g_small[best_j]:
                                 matched_small_per_iou[t_idx] += 1
+                                cls_matched_small_per_iou[cls_id, t_idx] += 1
                         elif p_iof is None or p_iof[i] < thr_f:
                             fp_mat[t_idx, i] = 1.0
             else:
@@ -332,16 +340,28 @@ def evaluate_predictions(
     map50_95 = (
         float(np.mean(ap_matrix[valid_classes, :])) if np.any(valid_classes) else 0.0
     )
-    ar_small = (
+    ar_small_micro = (
         float(np.mean(matched_small_per_iou / float(total_small_gt)))
         if total_small_gt > 0
         else 0.0
     )
-    ar_small_50 = (
+    ar_small_50_micro = (
         float(matched_small_per_iou[0] / float(total_small_gt))
         if total_small_gt > 0
         else 0.0
     )
+
+    valid_small_cls = cls_small_gt > 0
+    if np.any(valid_small_cls):
+        per_cls_recall = (
+            cls_matched_small_per_iou[valid_small_cls, :]
+            / cls_small_gt[valid_small_cls, np.newaxis].astype(np.float64)
+        )
+        ar_small_macro = float(np.mean(per_cls_recall))
+        ar_small_50_macro = float(np.mean(per_cls_recall[:, 0]))
+    else:
+        ar_small_macro = 0.0
+        ar_small_50_macro = 0.0
 
     per_class_ap50: dict[str, float] = {}
     per_class_ap50_95: dict[str, float] = {}
@@ -356,8 +376,12 @@ def evaluate_predictions(
         "ignore_regions": bool(ignore_regions),
         "map50": round(map50, 4),
         "map50_95": round(map50_95, 4),
-        "ar_small": round(ar_small, 4),
-        "ar_small_50": round(ar_small_50, 4),
+        "ar_small": round(ar_small_micro, 4),
+        "ar_small_micro": round(ar_small_micro, 4),
+        "ar_small_macro": round(ar_small_macro, 4),
+        "ar_small_50": round(ar_small_50_micro, 4),
+        "ar_small_50_micro": round(ar_small_50_micro, 4),
+        "ar_small_50_macro": round(ar_small_50_macro, 4),
         "total_small_gt": int(total_small_gt),
         "per_class_ap50": per_class_ap50,
         "per_class_ap50_95": per_class_ap50_95,
@@ -692,11 +716,14 @@ def benchmark_model(
         "max_det": max_det,
         "pre_nms_topk": pre_nms_topk,
         "use_sahi": use_sahi,
+        "sahi_max_det_cap_applied": bool(use_sahi),
         "enable_clahe": enable_clahe,
         # Headline metrics (no ignored regions -> matches Ultralytics YOLO format)
         "map50": acc_no_ign["map50"],
         "map50_95": acc_no_ign["map50_95"],
         "ar_small": acc_no_ign["ar_small"],
+        "ar_small_micro": acc_no_ign["ar_small_micro"],
+        "ar_small_macro": acc_no_ign["ar_small_macro"],
         "ar_small_50": acc_no_ign["ar_small_50"],
         "total_small_gt": acc_no_ign["total_small_gt"],
         "without_ignored_regions": acc_no_ign,
@@ -976,6 +1003,66 @@ def _load_json_safe(path: Path) -> dict[str, object]:
         return {}
 
 
+def _write_audit_json(
+    path: Path,
+    rows: Sequence[dict[str, object]],
+    num_images: int,
+    conf_threshold: float,
+    iou_threshold: float,
+    max_det: int,
+    pre_nms_topk: int,
+) -> None:
+    """Atomically write custom-vs-pycocotools delta audit JSON."""
+    audit_rows = []
+    for row in rows:
+        c_no = row["without_ignored_regions"]      # type: ignore[index]
+        p_no = row["pycocotools_without_ignored"]  # type: ignore[index]
+        c_ig = row["with_ignored_regions"]         # type: ignore[index]
+        p_ig = row["pycocotools_with_ignored"]     # type: ignore[index]
+        if "map50_max600" not in p_no or "map50_max600" not in p_ig:
+            audit_rows.append(
+                {
+                    "label": row["label"],
+                    "num_images": row["num_images"],
+                    "skipped_reason": p_no.get("reason", "skipped"),
+                }
+            )
+            continue
+        d_50_no = round(float(c_no["map50"]) - float(p_no["map50_max600"]), 4)
+        d_95_no = round(float(c_no["map50_95"]) - float(p_no["map50_95_max600"]), 4)
+        d_50_ig = round(float(c_ig["map50"]) - float(p_ig["map50_max600"]), 4)
+        d_95_ig = round(float(c_ig["map50_95"]) - float(p_ig["map50_95_max600"]), 4)
+        audit_rows.append(
+            {
+                "label": row["label"],
+                "num_images": row["num_images"],
+                "delta_map50_no_ign": d_50_no,
+                "delta_map50_95_no_ign": d_95_no,
+                "delta_map50_with_ign": d_50_ig,
+                "delta_map50_95_with_ign": d_95_ig,
+                "ours_ar_small_micro": c_no.get("ar_small_micro", c_no.get("ar_small")),
+                "ours_ar_small_macro": c_no.get("ar_small_macro"),
+                "coco_ar_small_max600": p_no.get("ar_small_max600"),
+                "gap_gt_0_005": any(abs(v) > 0.005 for v in (d_50_no, d_95_no, d_50_ig, d_95_ig)),
+            }
+        )
+
+    audit = {
+        "num_images": num_images,
+        "conf_threshold": conf_threshold,
+        "iou_threshold": iou_threshold,
+        "max_det": max_det,
+        "pre_nms_topk": pre_nms_topk,
+        "ultralytics_comparable_setting": "without_ignored_regions",
+        "ar_small_note": (
+            "ar_small_micro pools small GTs (<32x32 px) across all classes; "
+            "ar_small_macro averages recall per class (matches pycocotools macro convention)."
+        ),
+        "comparisons": audit_rows,
+    }
+    _save_json(path, audit)
+
+
 def _model_row_matches(
     row: dict[str, object],
     model_path: Path,
@@ -1008,6 +1095,7 @@ def _model_row_matches(
             and int(row.get("max_det", -1)) == int(max_det)
             and int(row.get("pre_nms_topk", -1)) == int(pre_nms_topk)
             and bool(row.get("use_sahi", False)) == bool(use_sahi)
+            and (not use_sahi or bool(row.get("sahi_max_det_cap_applied", False)))
             and bool(row.get("enable_clahe", False)) == bool(enable_clahe)
         )
     except Exception:
@@ -1138,6 +1226,12 @@ def main() -> None:
     if not model_rows:
         raise FileNotFoundError(f"No ONNX detection models found under {args.models_dir}.")
 
+    audit_path = args.results_dir / "eval_audit_548.json"
+    audit_source_rows = list(model_rows)
+    _write_audit_json(
+        audit_path, audit_source_rows, len(samples), args.conf, args.iou, args.max_det, args.pre_nms_topk
+    )
+
     _plot_pareto(model_rows, pt_metrics, len(samples), args.results_dir / "benchmark_pareto.png")
     _plot_latency_breakdown(model_rows, len(samples), args.results_dir / "benchmark_latency_breakdown.png")
 
@@ -1194,6 +1288,10 @@ def main() -> None:
             "full_frame": full_all,
             "sahi_nmm": sahi_all,
         }
+        audit_source_rows.append(sahi_all)
+        _write_audit_json(
+            audit_path, audit_source_rows, len(samples), args.conf, args.iou, args.max_det, args.pre_nms_topk
+        )
         _save_json(out_json, summary)  # Atomic checkpoint after SAHI!
         _plot_sahi_comparison(full_all, sahi_all, len(samples), args.results_dir / "benchmark_sahi_ar_small.png")
 
@@ -1227,51 +1325,12 @@ def main() -> None:
         _save_json(out_json, summary)  # Atomic checkpoint after CLAHE robustness!
         _plot_degradation_robustness(robust, args.results_dir / "benchmark_degradation_robustness.png")
 
-    # Save audit report checking any custom-vs-pycocotools delta > 0.005
-    audit_rows = []
-    for row in model_rows:
-        c_no = row["without_ignored_regions"]      # type: ignore[index]
-        p_no = row["pycocotools_without_ignored"]  # type: ignore[index]
-        c_ig = row["with_ignored_regions"]         # type: ignore[index]
-        p_ig = row["pycocotools_with_ignored"]     # type: ignore[index]
-        if "map50_max600" not in p_no or "map50_max600" not in p_ig:
-            audit_rows.append(
-                {
-                    "label": row["label"],
-                    "num_images": row["num_images"],
-                    "skipped_reason": p_no.get("reason", "skipped"),
-                }
-            )
-            continue
-        d_50_no = round(float(c_no["map50"]) - float(p_no["map50_max600"]), 4)
-        d_95_no = round(float(c_no["map50_95"]) - float(p_no["map50_95_max600"]), 4)
-        d_50_ig = round(float(c_ig["map50"]) - float(p_ig["map50_max600"]), 4)
-        d_95_ig = round(float(c_ig["map50_95"]) - float(p_ig["map50_95_max600"]), 4)
-        audit_rows.append(
-            {
-                "label": row["label"],
-                "num_images": row["num_images"],
-                "delta_map50_no_ign": d_50_no,
-                "delta_map50_95_no_ign": d_95_no,
-                "delta_map50_with_ign": d_50_ig,
-                "delta_map50_95_with_ign": d_95_ig,
-                "gap_gt_0_005": any(abs(v) > 0.005 for v in (d_50_no, d_95_no, d_50_ig, d_95_ig)),
-            }
-        )
-
-    audit = {
-        "num_images": len(samples),
-        "conf_threshold": args.conf,
-        "iou_threshold": args.iou,
-        "max_det": args.max_det,
-        "pre_nms_topk": args.pre_nms_topk,
-        "ultralytics_comparable_setting": "without_ignored_regions",
-        "comparisons": audit_rows,
-    }
-    _save_json(args.results_dir / "eval_audit_548.json", audit)
+    _write_audit_json(
+        audit_path, audit_source_rows, len(samples), args.conf, args.iou, args.max_det, args.pre_nms_topk
+    )
     _save_json(out_json, summary)
     print(f"[bench] Saved summary -> {out_json}", flush=True)
-    print(f"[bench] Saved audit   -> {args.results_dir / 'eval_audit_548.json'}", flush=True)
+    print(f"[bench] Saved audit   -> {audit_path}", flush=True)
 
 
 if __name__ == "__main__":

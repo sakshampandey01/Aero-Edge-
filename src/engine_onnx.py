@@ -560,6 +560,15 @@ class OnnxDetector:
             class_agnostic=active_tiler.class_agnostic,
             merge_strategy=active_tiler.merge_strategy,
         )
+        # Enforce the same per-image max_det cap as predict() so SAHI outputs
+        # match pycocotools evaluation limits cleanly.
+        if self.max_det > 0 and len(merged) > self.max_det:
+            top_idx = np.argsort(-merged.scores, kind="mergesort")[: self.max_det]
+            merged = DetectionSet(
+                boxes=merged.boxes[top_idx],
+                scores=merged.scores[top_idx],
+                class_ids=merged.class_ids[top_idx],
+            )
         post_sum += (time.perf_counter() - t_merge_start) * 1000.0
 
         meta = LetterboxMeta(
