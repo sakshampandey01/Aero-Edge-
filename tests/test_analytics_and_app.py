@@ -161,11 +161,14 @@ def test_fastapi_routes_smoke() -> None:
     assert "models" in status_data and "sources" in status_data
     assert status_data["opt_model_key"] == "fp32_640"
     assert status_data["conf_threshold"] == pytest.approx(0.25)
+    assert "is_continuous_video" in status_data
 
     html = Path(index_resp.path).read_text(encoding="utf-8")
     assert "LEFT — Detection only" in html
     assert "RIGHT — Detection + analytics" in html
     assert 'value="fp32_640" selected' in html
+    assert 'id="still-banner"' in html
+    assert "Extras (experimental / non-core)" in html
 
     json_resp = asyncio.run(export_telemetry(format="json"))
     assert json_resp.status_code == 200
@@ -180,6 +183,13 @@ def test_fastapi_routes_smoke() -> None:
         payload = state.process_frame(force_sahi=False, reuse_last=False)
         assert payload is not None
         assert payload["type"] == "frame"
+        assert "is_continuous_video" in payload
         assert len(payload["left_jpg"]) > 100
         assert len(payload["right_jpg"]) > 100
         assert "p50_ms" in payload["right"] and "p95_ms" in payload["right"]
+        if not payload["is_continuous_video"]:
+            assert payload["right"]["track_count"] == 0
+            assert payload["alerts"] == []
+            assert not state.tracker._tracks
+            assert not state.geofence._entry_times
+            assert len(state.telemetry) == 0

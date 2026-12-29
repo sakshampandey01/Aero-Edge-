@@ -25,6 +25,7 @@ const btnReset = document.getElementById("btn-reset");
 const roiHint = document.getElementById("roi-hint");
 const fileUpload = document.getElementById("file-upload");
 const alertFeed = document.getElementById("alert-feed");
+const stillBanner = document.getElementById("still-banner");
 
 let ws = null;
 let playing = true;
@@ -183,9 +184,16 @@ function connect() {
     const msg = JSON.parse(event.data);
     if (msg.type === "status") {
       populateSources(msg.data.sources, msg.data.active_source);
+      if (stillBanner) {
+        stillBanner.classList.toggle("hidden", Boolean(msg.data.is_continuous_video));
+      }
       return;
     }
     if (msg.type !== "frame") return;
+
+    if (stillBanner) {
+      stillBanner.classList.toggle("hidden", Boolean(msg.is_continuous_video));
+    }
 
     drawBase64ToCanvas(msg.left_jpg, canvasLeft, ctxLeft, false);
     drawBase64ToCanvas(msg.right_jpg, canvasRight, ctxRight, true);

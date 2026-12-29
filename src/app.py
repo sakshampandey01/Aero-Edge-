@@ -94,7 +94,7 @@ def _discover_sources() -> list[dict[str, str]]:
         sources.append(
             {
                 "id": "visdrone_val",
-                "label": "VisDrone2019-DET val sequence (548 frames)",
+                "label": "VisDrone2019-DET val (548 unrelated still frames — tracking N/A)",
                 "kind": "image_seq",
                 "path": str(VISDRONE_VAL_DIR),
             }
@@ -168,6 +168,10 @@ class ConsoleState:
         self.models[key] = det
         self.model_sizes_mb[key] = round(path.stat().st_size / (1024 * 1024), 3)
         return det
+
+    def is_continuous_video(self) -> bool:
+        """True only when active source is a continuous video clip."""
+        return self.reader is not None and self.reader.mode == "video"
 
     def ensure_reader(self) -> FrameReader | None:
         if self.reader is not None:
@@ -309,26 +313,51 @@ class ConsoleState:
 
                 assert isinstance(opt_out.detections, DetectionSet)
                 right_count = len(opt_out.detections)
-                tracks = self.tracker.update(opt_out.detections)
-                track_count = len(tracks)
+                continuous = self.is_continuous_video()
+                if continuous:
+                    tracks = self.tracker.update(opt_out.detections)
+                    track_count = len(tracks)
 
-                centroids = [t.centroid for t in tracks]
-                self.heatmap.update(base_right.shape, centroids)
-                in_zone_map, alerts = self.geofence.evaluate(
-                    tracks, base_right.shape, frame_id=frame_id, class_names=VISDRONE_CLASSES
-                )
-                self.telemetry.log_tracks(
-                    frame_id=frame_id,
-                    tracks=tracks,
-                    in_zone_map=in_zone_map,
-                    latency_ms=opt_out.timings.total_ms,
-                    mode=active_mode,
-                    class_names=VISDRONE_CLASSES,
-                )
+                    centroids = [t.centroid for t in tracks]
+                    self.heatmap.update(base_right.shape, centroids)
+                    in_zone_map, alerts = self.geofence.evaluate(
+                        tracks, base_right.shape, frame_id=frame_id, class_names=VISDRONE_CLASSES
+                    )
+                    self.telemetry.log_tracks(
+                        frame_id=frame_id,
+                        tracks=tracks,
+                        in_zone_map=in_zone_map,
+                        latency_ms=opt_out.timings.total_ms,
+                        mode=active_mode,
+                        class_names=VISDRONE_CLASSES,
+                    )
 
-                right_canvas = self.heatmap.overlay(base_right) if self.show_heatmap else base_right.copy()
-                right_canvas = self.geofence.draw(right_canvas, alerted_zones=set(in_zone_map.values()))
-                right_canvas = draw_tracked_overlay(right_canvas, tracks, in_zone_map, VISDRONE_CLASSES)
+                    right_canvas = self.heatmap.overlay(base_right) if self.show_heatmap else base_right.copy()
+                    right_canvas = self.geofence.draw(right_canvas, alerted_zones=set(in_zone_map.values()))
+                    right_canvas = draw_tracked_overlay(right_canvas, tracks, in_zone_map, VISDRONE_CLASSES)
+
+                    active_alerts = [
+                        {
+                            "time": time.strftime("%H:%M:%S", time.localtime(a.timestamp)),
+                            "track_id": a.track_id,
+                            "class": a.class_name,
+                            "zone": a.zone_name,
+                            "dwell_sec": a.dwell_sec,
+                        }
+                        for a in alerts[:12]
+                    ]
+                else:
+                    # Do not fabricate persistent track IDs, heatmaps, or dwell timers
+                    # across unrelated still images (e.g. VisDrone-DET val sequence).
+                    self.tracker.reset()
+                    self.heatmap.reset()
+                    self.geofence._entry_times.clear()
+                    track_count = 0
+                    right_canvas = self.geofence.draw(base_right.copy(), alerted_zones=set())
+                    right_canvas = draw_detections_basic(
+                        right_canvas, opt_out.detections, VISDRONE_CLASSES, color=(52, 211, 153)
+                    )
+                    active_alerts = []
 
                 class_counts = dict(
                     Counter(
@@ -336,16 +365,6 @@ class ConsoleState:
                         for c in opt_out.detections.class_ids
                     )
                 )
-                active_alerts = [
-                    {
-                        "time": time.strftime("%H:%M:%S", time.localtime(a.timestamp)),
-                        "track_id": a.track_id,
-                        "class": a.class_name,
-                        "zone": a.zone_name,
-                        "dwell_sec": a.dwell_sec,
-                    }
-                    for a in alerts[:12]
-                ]
 
             right_ms = opt_out.timings.total_ms
             right_pre = opt_out.timings.pre_ms
@@ -373,6 +392,7 @@ class ConsoleState:
             "type": "frame",
             "frame_id": frame_id,
             "source_name": source_name,
+            "is_continuous_video": self.is_continuous_video(),
             "mode": active_mode,
             "is_sahi": force_sahi,
             "left_jpg": _encode_jpeg_b64(left_canvas),
@@ -432,6 +452,7 @@ async def api_status() -> dict[str, Any]:
         "models": state.available_models(),
         "sources": _discover_sources(),
         "active_source": state.active_source_id,
+        "is_continuous_video": state.is_continuous_video(),
         "opt_model_key": state.opt_model_key,
         "playing": state.playing,
         "enable_clahe": state.enable_clahe,

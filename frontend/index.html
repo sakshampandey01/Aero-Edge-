@@ -37,12 +37,16 @@
   </header>
 
   <main class="max-w-[1600px] mx-auto px-4 py-4 space-y-4">
-    <!-- Control Strip -->
+    <!-- Honest still-frame warning banner -->
+    <div id="still-banner" class="hidden rounded-lg border border-amber-700/70 bg-amber-950/60 px-3 py-2 text-xs text-amber-200">
+      <strong>Still-frame mode:</strong> This source consists of unrelated images (not a continuous video), so temporal tracking IDs, heatmaps, and ROI dwell timers are disabled to avoid fabricated tracks. Upload a continuous drone <code>.mp4</code> clip above (or drop one in <code>data/samples/</code>) to enable tracking &amp; geofence alerts.
+    </div>
+
+    <!-- Primary Control Strip -->
     <section class="panel rounded-xl p-3 flex flex-wrap items-center gap-3 text-xs">
       <div class="flex items-center gap-1.5">
         <button id="btn-play" class="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold px-3 py-1.5 rounded">Pause</button>
         <button id="btn-step" class="bg-slate-800 hover:bg-slate-700 border border-slate-600 px-2.5 py-1.5 rounded">Step</button>
-        <button id="btn-sahi" class="bg-amber-600 hover:bg-amber-500 text-white font-semibold px-3 py-1.5 rounded">Deep Scan (SAHI)</button>
       </div>
 
       <div class="h-5 w-px bg-slate-700"></div>
@@ -56,10 +60,6 @@
           <input id="chk-heatmap" type="checkbox" checked class="accent-orange-400" />
           <span>Heatmap</span>
         </label>
-        <label class="flex items-center gap-1.5 cursor-pointer">
-          <input id="chk-obb" type="checkbox" class="accent-teal-400" />
-          <span>Satellite OBB</span>
-        </label>
       </div>
 
       <div class="h-5 w-px bg-slate-700"></div>
@@ -67,9 +67,13 @@
       <label class="flex items-center gap-2">
         <span class="text-slate-400">Right Model</span>
         <select id="opt-model-select" class="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-200">
-          <option value="fp32_640" selected>FP32 640 (9.40 MB)</option>
-          <option value="fp32_960">FP32 960 (9.61 MB)</option>
-          <option value="int8_mixed">INT8 Mixed — last-12 heuristic (3.01 MB)</option>
+          <optgroup label="Core FP32 Models">
+            <option value="fp32_640" selected>FP32 640 (9.40 MB)</option>
+            <option value="fp32_960">FP32 960 (9.61 MB)</option>
+          </optgroup>
+          <optgroup label="Extras (experimental)">
+            <option value="int8_mixed">INT8 Mixed — last-12 heuristic (3.01 MB, slower on non-VNNI CPU)</option>
+          </optgroup>
         </select>
       </label>
 
@@ -91,6 +95,23 @@
         <button id="btn-reset" class="bg-slate-800 hover:bg-slate-700 border border-slate-600 px-2.5 py-1.5 rounded">Reset Stats</button>
       </div>
     </section>
+
+    <!-- Extras (Experimental / Non-Core Features) -->
+    <details class="panel rounded-xl px-3 py-2 text-xs">
+      <summary class="cursor-pointer font-semibold text-slate-400 hover:text-slate-200 select-none">
+        Extras (experimental / non-core): SAHI tiling, Satellite OBB, INT8 Mixed
+      </summary>
+      <div class="mt-2.5 pt-2.5 border-t border-slate-800 flex flex-wrap items-center gap-4">
+        <div class="flex items-center gap-2">
+          <button id="btn-sahi" class="bg-amber-700/80 hover:bg-amber-600 text-white font-semibold px-3 py-1 rounded">Deep Scan (SAHI)</button>
+          <span class="text-slate-400">Experimental: prior uncapped 548-val union NMM dropped mAP@0.5 vs full-frame &amp; ran ~15× slower (pending Phase 2 re-test).</span>
+        </div>
+        <label class="flex items-center gap-1.5 cursor-pointer">
+          <input id="chk-obb" type="checkbox" class="accent-teal-400" />
+          <span>Satellite OBB <span class="text-slate-400">(pretrained DOTAv1 extra)</span></span>
+        </label>
+      </div>
+    </details>
 
     <!-- Split-Screen A/B Video View -->
     <section class="grid grid-cols-1 lg:grid-cols-2 gap-4">
